@@ -1,0 +1,12 @@
+{
+  "base_vma": 536872960,
+  "cave_vma": 536872992,
+  "cave_size": 2004,
+  "symbols": {
+    "hook_hall_sample_trampoline": 536873301,
+    "hook_hall_press": 536873321,
+    "hook_paw_read_burst": 536873929,
+    "cmd6b_trampoline": 536874793,
+    "g_defaults": 536874928
+  }
+}

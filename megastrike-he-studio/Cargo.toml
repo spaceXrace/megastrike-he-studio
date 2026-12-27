@@ -1,0 +1,23 @@
+[package]
+name = "megastrike-he-studio"
+version = "0.1.0"
+edition = "2024"
+description = "MegaStrike HE Studio: Hall Strike, Polar Aim 3D Aim Trainer, Live Tuner & Firmware Patcher for Keychron Hall-Effect Mice"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
+hidapi = "2.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+crc32fast = "1.4"
+sha2 = "0.10"
+rfd = "0.15"
+chrono = "0.4"
+dirs = "6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

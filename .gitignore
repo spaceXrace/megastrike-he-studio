@@ -1,0 +1,17 @@
+# Proprietary & locally generated firmware binaries (NEVER commit Keychron stock/bootloader dumps!)
+*.bin
+!megastrike-he-studio/assets/custom_cave_v1011.bin
+!megastrike-he-studio/assets/g6he_cad_field.bin
+
+# Build artifacts
+megastrike-he-studio/target/
+__pycache__/
+*.pyc
+*.o
+*.elf
+
+# Local calibration data, traces & logs
+calibration_data/
+*.npz
+*.log
+*.ppm
