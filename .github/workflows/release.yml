@@ -32,13 +32,13 @@ jobs:
             bin_name: megastrike-he-studio.exe
             archive: zip
             run_tests: true
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             asset_suffix: macos-arm64
             bin_name: megastrike-he-studio
             archive: tar.gz
             run_tests: true
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             asset_suffix: macos-x86_64
             bin_name: megastrike-he-studio
