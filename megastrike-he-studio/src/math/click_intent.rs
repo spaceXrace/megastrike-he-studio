@@ -48,7 +48,7 @@ pub fn travel_mm_to_mv(travel_mm: f32, left: bool) -> f32 {
 /// Examples at `vel_thresh = 2000 mV/s`:
 /// - `0.10 mm` -> `16.0 mV` impulse gate -> `8.0 ms`
 /// - `0.05 mm` -> `23.8 mV` impulse gate -> `12.0 ms`
-/// - `0.02 mm` (SUPERSNIPE) -> `28.4 mV` impulse gate -> `14.0 ms`
+/// - `0.02 mm` -> `28.4 mV` impulse gate -> `14.0 ms` (or `19.0 ms` at `1500 mV/s` SUPERSNIPE Recommended)
 /// - `0.01 mm` -> `30.0 mV` impulse gate -> `15.0 ms`
 pub fn auto_speed_window_ms(act_mm: f32, vel_thresh_mv_s: i32) -> f32 {
     let depth_frac = ((0.10 - act_mm.clamp(0.01, 0.10)) / 0.09).clamp(0.0, 1.0);
@@ -86,7 +86,7 @@ pub fn check_window_health(
 
     let ghost_risk = vel_thresh_mv_s > 0
         && (win_ms < 5.0 || req_impulse_mv < min_safe_impulse_mv);
-    let very_long = vel_thresh_mv_s > 0 && !ghost_risk && (win_ms > 18.0 || req_impulse_mv > 42.0);
+    let very_long = vel_thresh_mv_s > 0 && !ghost_risk && (win_ms > 20.0 || req_impulse_mv > 42.0);
 
     WindowAssessment {
         req_impulse_mv,
@@ -293,12 +293,16 @@ mod tests {
         assert!((auto_speed_window_ms(0.10, 2000) - 8.0).abs() < 0.01);
         assert!((auto_speed_window_ms(0.05, 2000) - 12.0).abs() < 0.01);
         assert!((auto_speed_window_ms(0.02, 2000) - 14.0).abs() < 0.01);
+        assert!((auto_speed_window_ms(0.02, 1500) - 19.0).abs() < 0.01);
 
         let low = check_window_health(0.02, 2000, 2000);
         assert!(low.ghost_risk);
         assert!(!low.very_long);
 
-        let auto_snipe = check_window_health(0.02, 2000, 14000);
+        let rec_snipe = ClickIntentConfig::preset_recommended_supersnipe();
+        assert_eq!(rec_snipe.vel_thresh_mv_s, 1500);
+        assert_eq!(rec_snipe.window_us, 19000);
+        let auto_snipe = check_window_health(0.02, rec_snipe.vel_thresh_mv_s, rec_snipe.window_us);
         assert!(!auto_snipe.ghost_risk);
         assert!(!auto_snipe.very_long);
 

@@ -291,6 +291,12 @@ pub fn show_dashboard(
                                 toggle_center = Some(resp.rect.center());
                                 if ci_enabled && resp.changed() {
                                     if snipe_on {
+                                        if ci_draft.vel_thresh_mv_s
+                                            == ClickIntentConfig::preset_recommended().vel_thresh_mv_s
+                                        {
+                                            ci_draft.vel_thresh_mv_s =
+                                                ClickIntentConfig::SUPERSNIPE_VEL_THRESH_MV_S;
+                                        }
                                         ci_draft.act_override_01 = ClickIntentConfig::SUPERSNIPE_ACT_01;
                                         let win_ms = auto_speed_window_ms(
                                             ci_draft.act_override_01 as f32 / 100.0,
@@ -299,6 +305,12 @@ pub fn show_dashboard(
                                         ci_draft.window_us = (win_ms * 1000.0).round() as u16;
                                         fx.trigger_supersnipe(resp.rect.center(), Some(label_center));
                                     } else {
+                                        if ci_draft.vel_thresh_mv_s
+                                            == ClickIntentConfig::SUPERSNIPE_VEL_THRESH_MV_S
+                                        {
+                                            ci_draft.vel_thresh_mv_s =
+                                                ClickIntentConfig::preset_recommended().vel_thresh_mv_s;
+                                        }
                                         ci_draft.act_override_01 = 0;
                                         let win_ms = auto_speed_window_ms(0.10, ci_draft.vel_thresh_mv_s);
                                         ci_draft.window_us = (win_ms * 1000.0).round() as u16;

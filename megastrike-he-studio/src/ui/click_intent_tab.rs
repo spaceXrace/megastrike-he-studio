@@ -835,8 +835,17 @@ pub fn show_click_intent_tab(
             let mut use_custom_act = st.draft.act_override_01 > 0;
             if mini_toggle(ui, &mut use_custom_act, "Custom Actuation Point (SUPERSNIPE)") {
                 st.draft.act_override_01 = if use_custom_act {
+                    if st.draft.vel_thresh_mv_s
+                        == ClickIntentConfig::preset_recommended().vel_thresh_mv_s
+                    {
+                        st.draft.vel_thresh_mv_s = ClickIntentConfig::SUPERSNIPE_VEL_THRESH_MV_S;
+                    }
                     ClickIntentConfig::SUPERSNIPE_ACT_01
                 } else {
+                    if st.draft.vel_thresh_mv_s == ClickIntentConfig::SUPERSNIPE_VEL_THRESH_MV_S {
+                        st.draft.vel_thresh_mv_s =
+                            ClickIntentConfig::preset_recommended().vel_thresh_mv_s;
+                    }
                     0
                 };
                 if use_custom_act {

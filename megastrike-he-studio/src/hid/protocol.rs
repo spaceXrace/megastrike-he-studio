@@ -99,8 +99,10 @@ impl Default for ClickIntentConfig {
 impl ClickIntentConfig {
     /// SUPERSNIPE Recommended actuation: 20% of Keychron Setting 1 (0.10 mm) = 0.02 mm.
     pub const SUPERSNIPE_ACT_01: u8 = 2;
-    /// SUPERSNIPE Recommended speed window: 14.0 ms (~28 mV raw impulse gate at 2000 mV/s to block tremor/noise).
-    pub const SUPERSNIPE_WINDOW_US: u16 = 14000;
+    /// SUPERSNIPE Recommended minimum click speed (mV/s).
+    pub const SUPERSNIPE_VEL_THRESH_MV_S: i32 = 1500;
+    /// SUPERSNIPE Recommended speed window: 19.0 ms (~28.5 mV raw impulse gate at 1500 mV/s to block tremor/noise).
+    pub const SUPERSNIPE_WINDOW_US: u16 = 19000;
 
     pub fn preset_recommended() -> Self {
         Self {
@@ -122,6 +124,7 @@ impl ClickIntentConfig {
     pub fn preset_recommended_supersnipe() -> Self {
         Self {
             act_override_01: Self::SUPERSNIPE_ACT_01,
+            vel_thresh_mv_s: Self::SUPERSNIPE_VEL_THRESH_MV_S,
             window_us: Self::SUPERSNIPE_WINDOW_US,
             ..Self::preset_recommended()
         }
