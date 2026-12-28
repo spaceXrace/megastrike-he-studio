@@ -22,22 +22,19 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolarMode {
-    LongTermBenchmark,
-    QuickCalibration,
+pub enum PolarSubTab {
+    Train,
+    Stats,
+    Setup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LongTermView {
-    Baseline,
+pub enum StatsView {
+    LongTerm,
     BlindAB,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompareView {
     Round2,
     Final,
-    BlindAB,
+    QuickBaseline,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,7 +148,8 @@ struct TrackSpec {
 }
 
 pub struct AimTrainerState {
-    pub polar_mode: PolarMode,
+    pub sub_tab: PolarSubTab,
+    pub stats_view: StatsView,
     pub dpi: u16,
     pub game: GamePreset,
     pub in_game_sens: f64,
@@ -169,7 +167,6 @@ pub struct AimTrainerState {
     pub long_term_store: LongTermStore,
     pub long_term_fit: Option<PureVectorFit>,
     pub long_term_repeatability: Option<f64>,
-    pub lt_view: LongTermView,
     pub lt_confirm_clear: bool,
 
     // Quick Calibration (single-session pipeline)
@@ -181,7 +178,6 @@ pub struct AimTrainerState {
     pub ab_off_fit: Option<PureVectorFit>,
     pub ab_on_fit: Option<PureVectorFit>,
     pub ab_order_text: String,
-    pub compare_view: CompareView,
     pub show_gain_overlay: bool,
 
     pub mode: TrainerMode,
@@ -219,7 +215,8 @@ impl Default for AimTrainerState {
             .find(|g| g.name() == cfg.game_name)
             .unwrap_or(GamePreset::Valorant);
         let mut st = Self {
-            polar_mode: PolarMode::LongTermBenchmark,
+            sub_tab: PolarSubTab::Train,
+            stats_view: StatsView::LongTerm,
             dpi: if cfg.manual_dpi >= 50 { cfg.manual_dpi } else { 1600 },
             game,
             in_game_sens: if cfg.in_game_sens > 0.001 { cfg.in_game_sens } else { game.default_sens() },
@@ -234,7 +231,6 @@ impl Default for AimTrainerState {
             long_term_store: LongTermStore::default(),
             long_term_fit: None,
             long_term_repeatability: None,
-            lt_view: LongTermView::Baseline,
             lt_confirm_clear: false,
             baseline_session: None,
             baseline_fit: None,
@@ -244,7 +240,6 @@ impl Default for AimTrainerState {
             ab_off_fit: None,
             ab_on_fit: None,
             ab_order_text: String::new(),
-            compare_view: CompareView::Final,
             show_gain_overlay: true,
             mode: TrainerMode::Dashboard,
             run_purpose: RunPurpose::LongTermBaseline,
@@ -283,13 +278,6 @@ impl Default for AimTrainerState {
                 st.ab_on_fit = saved.ab_on_fit;
                 st.ab_order_text = saved.ab_order_text;
                 st.draft_pv = saved.draft_pv;
-                if st.ab_on_fit.is_some() && st.ab_off_fit.is_some() {
-                    st.compare_view = CompareView::BlindAB;
-                } else if st.final_fit.is_some() {
-                    st.compare_view = CompareView::Final;
-                } else if st.round2_fit.is_some() {
-                    st.compare_view = CompareView::Round2;
-                }
             }
         }
         if let Ok(raw) = std::fs::read_to_string(polar_long_term_path()) {
@@ -297,6 +285,17 @@ impl Default for AimTrainerState {
                 st.long_term_store = store;
                 st.recompute_long_term(false);
             }
+        }
+        if st.long_term_fit.is_some() {
+            st.stats_view = StatsView::LongTerm;
+        } else if st.ab_on_fit.is_some() && st.ab_off_fit.is_some() {
+            st.stats_view = StatsView::BlindAB;
+        } else if st.final_fit.is_some() {
+            st.stats_view = StatsView::Final;
+        } else if st.round2_fit.is_some() {
+            st.stats_view = StatsView::Round2;
+        } else if st.baseline_fit.is_some() {
+            st.stats_view = StatsView::QuickBaseline;
         }
         st
     }
@@ -664,7 +663,8 @@ impl AimTrainerState {
                 if self.run_has_custom_fw {
                     worker.send(HidCmd::SetPureVectorTemp(self.draft_pv));
                 }
-                self.lt_view = LongTermView::Baseline;
+                self.stats_view = StatsView::LongTerm;
+                self.sub_tab = PolarSubTab::Train;
                 self.show_gain_overlay = true;
                 self.append_history("long_term_run", self.long_term_fit.as_ref(), None, None, None);
 
@@ -707,7 +707,8 @@ impl AimTrainerState {
                 self.draft_pv.gain_q15 = compose_iterative_refinement(base_q15, &res_fit, self.round2_damping);
                 self.draft_pv.enabled = 1;
                 self.round2_fit = Some(res_fit);
-                self.compare_view = CompareView::Round2;
+                self.stats_view = StatsView::Round2;
+                self.sub_tab = PolarSubTab::Stats;
                 self.show_gain_overlay = false;
                 self.selected_step = RunPurpose::Warmup2;
                 if self.run_has_custom_fw {
@@ -723,7 +724,8 @@ impl AimTrainerState {
             }
             RunPurpose::FinalCompare => {
                 self.final_fit = Some(fit_purevector(&sess, self.fit_opts));
-                self.compare_view = CompareView::Final;
+                self.stats_view = StatsView::Final;
+                self.sub_tab = PolarSubTab::Stats;
                 self.selected_step = RunPurpose::BlindAB;
                 self.show_gain_overlay = false;
                 self.save_session_to_disk();
@@ -764,8 +766,8 @@ impl AimTrainerState {
                 self.ab_order_text = order.clone();
                 self.ab_off_fit = Some(off_fit);
                 self.ab_on_fit = Some(on_fit);
-                self.compare_view = CompareView::BlindAB;
-                self.lt_view = LongTermView::BlindAB;
+                self.stats_view = StatsView::BlindAB;
+                self.sub_tab = PolarSubTab::Stats;
                 self.show_gain_overlay = false;
                 self.save_session_to_disk();
                 self.append_history(
@@ -783,7 +785,7 @@ impl AimTrainerState {
     }
 
     pub fn refit_baseline(&mut self) {
-        if self.polar_mode == PolarMode::LongTermBenchmark && !self.long_term_store.runs.is_empty() {
+        if !self.long_term_store.runs.is_empty() {
             self.recompute_long_term(true);
         } else if let Some(sess) = &self.baseline_session {
             let fit = fit_purevector(sess, self.fit_opts);
@@ -825,6 +827,124 @@ impl AimTrainerState {
     }
 }
 
+fn draw_kpi_grid(ui: &mut egui::Ui, avail_w: f32, kpi_items: &[(&str, String, String, Color32)]) {
+    if kpi_items.is_empty() {
+        return;
+    }
+    if avail_w >= 760.0 {
+        ui.columns(4, |cols| {
+            for (i, (title, val, sub, col)) in kpi_items.iter().enumerate() {
+                metric_tile(&mut cols[i], title, val, sub, *col);
+            }
+        });
+    } else if avail_w >= 400.0 {
+        for chunk in kpi_items.chunks(2) {
+            ui.columns(2, |cols| {
+                for (i, (title, val, sub, col)) in chunk.iter().enumerate() {
+                    metric_tile(&mut cols[i], title, val, sub, *col);
+                }
+            });
+            ui.add_space(8.0);
+        }
+    } else {
+        for (title, val, sub, col) in kpi_items {
+            metric_tile(ui, title, val, sub, *col);
+            ui.add_space(6.0);
+        }
+    }
+}
+
+fn baseline_kpi_items(
+    b: &PureVectorFit,
+    is_long_term: bool,
+    repeatability: Option<f64>,
+) -> Vec<(&'static str, String, String, Color32)> {
+    let fourth = if is_long_term {
+        if let Some(r) = repeatability {
+            let (sub, col) = if r >= 0.55 {
+                ("Repeatable directional bias".to_string(), ACCENT_GREEN)
+            } else if r >= 0.25 {
+                ("Keep adding sessions".to_string(), ACCENT_AMBER)
+            } else {
+                ("Mostly session noise so far".to_string(), ACCENT_RED)
+            };
+            ("Cross-Run Consistency", format!("r = {r:+.2}"), sub, col)
+        } else {
+            (
+                "Cross-Run Consistency",
+                "Need 2+ runs".to_string(),
+                "Log sessions across days".to_string(),
+                ACCENT_BLUE,
+            )
+        }
+    } else {
+        (
+            "Global Bias",
+            format!("{:+.1}%", b.global_bias_pct),
+            format!("Suggested {:.2}x sens", b.recommended_global_scale),
+            if b.global_bias_pct.abs() > 3.0 { ACCENT_AMBER } else { ACCENT_GREEN },
+        )
+    };
+    vec![
+        (
+            "Angle Spread",
+            format!("{:.1}%", b.dir_ratio_spread_pct),
+            format!("Anisotropy {:.1}% (lower = even)", b.anisotropy_pct),
+            ACCENT_AMBER,
+        ),
+        (
+            "Median TTK",
+            format!("{:.0} ms", b.med_ttk_ms),
+            format!("Micro-adjust {:.0} ms", b.med_micro_ms),
+            ACCENT_BLUE,
+        ),
+        (
+            "One-Motion Flicks",
+            format!("{:.0}%", b.one_motion_pct),
+            format!("{}/{} valid flicks", b.n_flicks_valid, b.n_flicks_total),
+            ACCENT_GREEN,
+        ),
+        fourth,
+    ]
+}
+
+fn compare_kpi_items(
+    b: &PureVectorFit,
+    a: &PureVectorFit,
+    vs_ref: &str,
+) -> Vec<(&'static str, String, String, Color32)> {
+    let dsp = a.dir_ratio_spread_pct - b.dir_ratio_spread_pct;
+    let dttk = a.med_ttk_ms - b.med_ttk_ms;
+    let dom = a.one_motion_pct - b.one_motion_pct;
+    let dhit = a.first_shot_hit_pct - b.first_shot_hit_pct;
+    vec![
+        (
+            "Angle Spread",
+            format!("{:.1}% -> {:.1}%", b.dir_ratio_spread_pct, a.dir_ratio_spread_pct),
+            format!("{dsp:+.1}% {} {vs_ref}", if dsp <= 0.0 { "tighter" } else { "wider" }),
+            if dsp <= 0.0 { ACCENT_GREEN } else { ACCENT_AMBER },
+        ),
+        (
+            "Median TTK",
+            format!("{:.0} -> {:.0} ms", b.med_ttk_ms, a.med_ttk_ms),
+            format!("{dttk:+.0} ms {} {vs_ref}", if dttk <= 0.0 { "faster" } else { "slower" }),
+            if dttk <= 0.0 { ACCENT_GREEN } else { ACCENT_AMBER },
+        ),
+        (
+            "One-Motion Flicks",
+            format!("{:.0}% -> {:.0}%", b.one_motion_pct, a.one_motion_pct),
+            format!("{dom:+.0}% {} {vs_ref}", if dom >= 0.0 { "better" } else { "worse" }),
+            if dom >= 0.0 { ACCENT_GREEN } else { ACCENT_AMBER },
+        ),
+        (
+            "1st-Shot Accuracy",
+            format!("{:.1}% -> {:.1}%", b.first_shot_hit_pct, a.first_shot_hit_pct),
+            format!("{dhit:+.1}% {} {vs_ref}", if dhit >= 0.0 { "better" } else { "worse" }),
+            if dhit >= 0.0 { ACCENT_GREEN } else { ACCENT_AMBER },
+        ),
+    ]
+}
+
 pub fn show_aim_trainer_tab(
     ui: &mut egui::Ui,
     st: &mut AimTrainerState,
@@ -852,7 +972,7 @@ pub fn show_aim_trainer_tab(
                     .color(TEXT_PRIMARY),
             );
             ui.label(
-                egui::RichText::new("Experimental directional sensitivity curve running on the mouse sensor.")
+                egui::RichText::new("Experimental directional sensitivity curve on the mouse sensor — unproven, log multi-day sessions before testing.")
                     .size(12.0)
                     .color(TEXT_SECONDARY),
             );
@@ -875,220 +995,621 @@ pub fn show_aim_trainer_tab(
                         .color(if hw_on { ACCENT_GREEN } else { TEXT_SECONDARY }),
                 );
             } else {
-                status_pill(
-                    ui,
-                    "Baseline Ready · Custom FW Not Active",
-                    ACCENT_BLUE,
-                    ACCENT_BLUE_TEXT,
-                );
+                status_pill(ui, "Custom FW Required", ACCENT_BLUE, ACCENT_BLUE_TEXT);
             }
         });
     });
 
-    ui.add_space(12.0);
-
-    // Info Banner
-    egui::Frame::new()
-        .fill(egui::Color32::from_rgba_unmultiplied(10, 132, 255, 18))
-        .stroke(Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(56, 152, 255, 120)))
-        .corner_radius(10.0)
-        .inner_margin(egui::Margin::symmetric(14, 9))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                status_pill(ui, "Experimental", ACCENT_BLUE, ACCENT_BLUE_TEXT);
-                ui.label(
-                    egui::RichText::new("Directional sensitivity scaling is unproven. Short single-session runs are noisy, so start with Long-Term Benchmark (Polar Aim off, 3x8 runs over several days) before applying a curve, then verify with Blind A/B.")
-                        .size(11.8)
-                        .color(TEXT_PRIMARY),
-                );
-            });
-        });
-
     ui.add_space(14.0);
 
-    // Compact Setup Strip (Live Auto-DPI when mouse connected, editable manual DPI otherwise)
-    card(ui, |ui| {
-        let mut cfg_changed = false;
-        ui.horizontal_wrapped(|ui| {
-            if has_live_dpi {
-                status_pill(
-                    ui,
-                    &format!("{} DPI · Live", st.dpi),
-                    ACCENT_GREEN,
-                    ACCENT_GREEN_TEXT,
-                );
-            } else {
-                let mut dpi_u32 = st.dpi as u32;
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut dpi_u32)
-                            .range(100..=32000)
-                            .speed(50.0)
-                            .suffix(" DPI"),
-                    )
-                    .changed()
-                {
-                    st.dpi = dpi_u32 as u16;
-                    cfg_changed = true;
-                }
-            }
-            ui.add_space(8.0);
-
-            egui::ComboBox::from_id_salt("game_preset_combo")
-                .selected_text(st.game.name())
-                .show_ui(ui, |ui| {
-                    for g in GamePreset::ALL {
-                        if ui.selectable_value(&mut st.game, g, g.name()).clicked() {
-                            st.in_game_sens = g.default_sens();
-                            st.fov_deg = g.default_fov();
-                            cfg_changed = true;
-                        }
-                    }
-                });
-
-            ui.add_space(6.0);
-            if ui
-                .add(
-                    egui::DragValue::new(&mut st.in_game_sens)
-                        .range(0.01..=200.0)
-                        .speed(0.02)
-                        .max_decimals(3)
-                        .prefix(if st.game == GamePreset::CustomCm360 { "" } else { "Sens " })
-                        .suffix(if st.game == GamePreset::CustomCm360 { " cm" } else { "" }),
-                )
-                .changed()
-            {
-                cfg_changed = true;
-            }
-            if ui
-                .add(egui::DragValue::new(&mut st.fov_deg).range(60.0..=130.0).prefix("FOV ").suffix("°"))
-                .changed()
-            {
-                cfg_changed = true;
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                status_pill(
-                    ui,
-                    &format!("{:.1} cm / 360°", st.current_cm360()),
-                    ACCENT_BLUE,
-                    ACCENT_BLUE_TEXT,
-                );
-            });
+    // Fixed Top Sub-Tab Bar (Train | Stats | Setup) + quiet sensitivity summary on right
+    ui.horizontal(|ui| {
+        segmented_control(
+            ui,
+            &mut st.sub_tab,
+            &[
+                (PolarSubTab::Train, "Train"),
+                (PolarSubTab::Stats, "Stats"),
+                (PolarSubTab::Setup, "Setup"),
+            ],
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {} DPI · {:.1} cm/360°",
+                    st.game.name(),
+                    st.dpi,
+                    st.current_cm360()
+                ))
+                .size(11.5)
+                .color(TEXT_TERTIARY),
+            );
         });
-        if cfg_changed {
-            let mut app_cfg = AppConfig::load();
-            app_cfg.game_name = st.game.name().to_string();
-            app_cfg.in_game_sens = st.in_game_sens;
-            app_cfg.fov_deg = st.fov_deg;
-            app_cfg.manual_dpi = st.dpi;
-            app_cfg.save();
-        }
     });
 
     ui.add_space(14.0);
 
     let avail_w = ui.available_width();
     let ctx = ui.ctx().clone();
+    let has_lt = st.long_term_fit.is_some();
+    let has_ab = st.ab_off_fit.is_some() && st.ab_on_fit.is_some();
+    let has_curve = has_lt
+        || st.baseline_fit.is_some()
+        || st.draft_pv.gain_q15.iter().any(|&q| q != 32768);
 
-    // Mode Switcher + Controls Card
-    card(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            segmented_control(
-                ui,
-                &mut st.polar_mode,
-                &[
-                    (PolarMode::LongTermBenchmark, "Long-Term Benchmark"),
-                    (PolarMode::QuickCalibration, "Quick Calibration"),
-                ],
-            );
-            ui.add_space(8.0);
-            if st.polar_mode == PolarMode::LongTermBenchmark {
-                let n_runs = st.long_term_store.runs.len();
-                let n_days = st.long_term_distinct_days();
-                let n_flicks = st.long_term_fit.as_ref().map(|f| f.n_flicks_valid).unwrap_or(0);
-                let (run_col, run_txt) = if n_runs >= 6 {
-                    (ACCENT_GREEN, ACCENT_GREEN_TEXT)
-                } else if n_runs >= 3 {
-                    (ACCENT_BLUE, ACCENT_BLUE_TEXT)
-                } else {
-                    (ACCENT_AMBER, ACCENT_AMBER_TEXT)
-                };
-                status_pill(
-                    ui,
-                    &format!("{n_runs} {} · {n_days} {} · {n_flicks} flicks",
-                        if n_runs == 1 { "run" } else { "runs" },
-                        if n_days == 1 { "day" } else { "days" }
-                    ),
-                    run_col,
-                    run_txt,
-                );
-                if let Some(r) = st.long_term_repeatability {
-                    let (rc, rt, lbl) = if r >= 0.55 {
-                        (ACCENT_GREEN, ACCENT_GREEN_TEXT, format!("Consistency r={r:.2} (Strong)"))
-                    } else if r >= 0.25 {
-                        (ACCENT_AMBER, ACCENT_AMBER_TEXT, format!("Consistency r={r:.2} (Moderate)"))
+    match st.sub_tab {
+        PolarSubTab::Train => {
+            let n_runs = st.long_term_store.runs.len();
+            let n_days = st.long_term_distinct_days();
+            let n_flicks = st.long_term_fit.as_ref().map(|f| f.n_flicks_valid).unwrap_or(0);
+
+            // Clean Action Card: Add Session + optional Apply / Blind A/B
+            card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(if n_runs == 0 {
+                                "Baseline Collection"
+                            } else {
+                                "Multi-Day Baseline"
+                            })
+                            .size(15.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                        );
+                        let sub = if n_runs == 0 {
+                            "Log a quick 24-target session (Polar Aim off) to measure your natural aim.".to_string()
+                        } else {
+                            format!(
+                                "{n_runs} {} · {n_days} {} · {n_flicks} valid flicks logged with Polar Aim off",
+                                if n_runs == 1 { "session" } else { "sessions" },
+                                if n_days == 1 { "day" } else { "days" }
+                            )
+                        };
+                        ui.label(egui::RichText::new(sub).size(12.0).color(TEXT_SECONDARY));
+                    });
+                });
+
+                ui.add_space(12.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    let btn_lbl = if n_runs == 0 {
+                        "Start First Session"
                     } else {
-                        (ACCENT_RED, ACCENT_RED, format!("Consistency r={r:.2} (Noisy)"))
+                        "Add Session"
                     };
-                    status_pill(ui, &lbl, rc, rt);
+                    if primary_button(ui, btn_lbl, true).clicked() {
+                        st.start_step(&ctx, RunPurpose::LongTermBaseline, worker, has_custom_fw);
+                    }
+                    if has_lt {
+                        ui.add_space(4.0);
+                        let apply_resp = secondary_button(ui, "Apply Curve", has_custom_fw);
+                        if apply_resp.clicked() {
+                            if let Some(fit) = &st.long_term_fit {
+                                let mut fw_cfg = fit_to_fw_config(fit, st.include_rotation);
+                                fw_cfg.enabled = 1;
+                                st.draft_pv = fw_cfg;
+                                worker.send(HidCmd::SetPureVector(st.draft_pv));
+                                st.save_session_to_disk();
+                                st.status_msg = format!(
+                                    "Multi-day curve ({n_runs} sessions) applied live. Run Blind A/B to verify."
+                                );
+                            }
+                        } else if !has_custom_fw {
+                            apply_resp.on_disabled_hover_text("Requires custom firmware on the mouse.");
+                        }
+                    }
+                    if has_curve {
+                        ui.add_space(4.0);
+                        let ab_resp = secondary_button(ui, "Blind A/B", has_custom_fw);
+                        if ab_resp.clicked() {
+                            if let Some(fit) = &st.long_term_fit {
+                                st.draft_pv = fit_to_fw_config(fit, st.include_rotation);
+                            }
+                            st.start_step(&ctx, RunPurpose::BlindAB, worker, has_custom_fw);
+                        } else if !has_custom_fw {
+                            ab_resp.on_disabled_hover_text("Blind A/B requires custom firmware to toggle Polar Aim silently.");
+                        }
+                    }
+                });
+
+                if !st.status_msg.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new(&st.status_msg).size(12.0).color(ACCENT_GREEN));
+                }
+            });
+
+            // Current Stats Summary directly below
+            if let Some(fit) = st.long_term_fit.as_ref().or(st.baseline_fit.as_ref()) {
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Current Stats")
+                            .size(14.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Charts & Comparisons ->")
+                                        .size(12.0)
+                                        .color(ACCENT_BLUE_TEXT),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            st.sub_tab = PolarSubTab::Stats;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                let items = baseline_kpi_items(fit, st.long_term_fit.is_some(), st.long_term_repeatability);
+                draw_kpi_grid(ui, avail_w, &items);
+            }
+        }
+
+        PolarSubTab::Stats => {
+            // Build available views in stable order (selector is ALWAYS left-anchored so it NEVER shifts!)
+            let mut avail_views: Vec<(StatsView, &str)> = Vec::new();
+            if st.long_term_fit.is_some() {
+                avail_views.push((StatsView::LongTerm, "Long-Term"));
+            }
+            if has_ab {
+                avail_views.push((StatsView::BlindAB, "Blind A/B"));
+            }
+            if st.round2_fit.is_some() && st.baseline_fit.is_some() {
+                avail_views.push((StatsView::Round2, "Refine"));
+            }
+            if st.final_fit.is_some() && st.baseline_fit.is_some() {
+                avail_views.push((StatsView::Final, "Final"));
+            }
+            if st.long_term_fit.is_none() && st.baseline_fit.is_some() {
+                avail_views.push((StatsView::QuickBaseline, "Baseline"));
+            }
+
+            if !avail_views.is_empty() && !avail_views.iter().any(|(v, _)| *v == st.stats_view) {
+                st.stats_view = avail_views[0].0;
+            }
+
+            let n_runs = st.long_term_store.runs.len();
+            let n_days = st.long_term_distinct_days();
+            let lt_lbl = format!(
+                "Long-Term ({n_runs} {} · {n_days} {})",
+                if n_runs == 1 { "run" } else { "runs" },
+                if n_days == 1 { "day" } else { "days" }
+            );
+
+            let (bef, aft, before_label, after_label): (
+                Option<&PureVectorFit>,
+                Option<&PureVectorFit>,
+                String,
+                String,
+            ) = if avail_views.is_empty() {
+                (None, None, String::new(), String::new())
+            } else {
+                match st.stats_view {
+                    StatsView::LongTerm => (st.long_term_fit.as_ref(), None, lt_lbl, String::new()),
+                    StatsView::BlindAB => (
+                        st.ab_off_fit.as_ref(),
+                        st.ab_on_fit.as_ref(),
+                        "Blind A/B · OFF".into(),
+                        "Blind A/B · ON".into(),
+                    ),
+                    StatsView::Round2 => (
+                        st.baseline_fit.as_ref(),
+                        st.round2_fit.as_ref(),
+                        "Baseline (Off)".into(),
+                        "Refine (On)".into(),
+                    ),
+                    StatsView::Final => (
+                        st.baseline_fit.as_ref(),
+                        st.final_fit.as_ref(),
+                        "Baseline (Off)".into(),
+                        "Final (On)".into(),
+                    ),
+                    StatsView::QuickBaseline => (
+                        st.baseline_fit.as_ref(),
+                        None,
+                        "Baseline (Off)".into(),
+                        String::new(),
+                    ),
+                }
+            };
+
+            if let Some(b) = bef {
+                // Fixed Left-Anchored Control Bar — zero pills on the left, so clicking never moves the selector!
+                ui.horizontal(|ui| {
+                    if avail_views.len() >= 2 {
+                        segmented_control(ui, &mut st.stats_view, &avail_views);
+                    } else if let Some((_, lbl)) = avail_views.first() {
+                        ui.label(egui::RichText::new(*lbl).size(13.5).strong().color(TEXT_PRIMARY));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        mini_toggle(ui, &mut st.show_gain_overlay, "Gain Curve");
+                        if st.stats_view == StatsView::BlindAB && !st.ab_order_text.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(&st.ab_order_text)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(TEXT_TERTIARY),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+
+                let kpis = if let Some(a) = aft {
+                    let vs_ref = if st.stats_view == StatsView::BlindAB { "vs OFF" } else { "vs Baseline" };
+                    compare_kpi_items(b, a, vs_ref)
+                } else {
+                    baseline_kpi_items(b, st.stats_view == StatsView::LongTerm, st.long_term_repeatability)
+                };
+                draw_kpi_grid(ui, avail_w, &kpis);
+
+                ui.add_space(14.0);
+                if avail_w >= 880.0 {
+                    ui.columns(2, |cols| {
+                        let w0 = cols[0].available_width().max(260.0);
+                        draw_polar_chart(&mut cols[0], Vec2::new(w0, 390.0), bef, aft, &before_label, &after_label, st.show_gain_overlay);
+                        let w1 = cols[1].available_width().max(280.0);
+                        draw_bias_bar_chart(&mut cols[1], Vec2::new(w1, 390.0), bef, aft, &before_label, &after_label);
+                    });
+                } else {
+                    let w_full = ui.available_width().max(260.0);
+                    draw_polar_chart(ui, Vec2::new(w_full, 360.0), bef, aft, &before_label, &after_label, st.show_gain_overlay);
+                    ui.add_space(12.0);
+                    draw_bias_bar_chart(ui, Vec2::new(w_full, 380.0), bef, aft, &before_label, &after_label);
+                }
+
+                ui.add_space(14.0);
+            } else {
+                // Empty-state live curve preview
+                let (active_q15, active_on) = match &snap.pv_status {
+                    Some(p) => (p.config.gain_q15, p.config.enabled != 0),
+                    None => (st.draft_pv.gain_q15, st.draft_pv.enabled != 0),
+                };
+                card(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(if has_custom_fw { "Active Mouse Curve" } else { "No Stats Yet" })
+                                .size(15.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if primary_button(ui, "Add First Session", true).clicked() {
+                                st.start_step(&ctx, RunPurpose::LongTermBaseline, worker, has_custom_fw);
+                            }
+                        });
+                    });
+                    ui.add_space(12.0);
+                    let draw_gain_grid = |ui: &mut egui::Ui| {
+                        ui.label(egui::RichText::new("16-Direction Gains").size(11.5).color(TEXT_SECONDARY));
+                        ui.add_space(8.0);
+                        let grid_cols = if ui.available_width() >= 360.0 { 4 } else { 2 };
+                        let grid_rows = 16 / grid_cols;
+                        egui::Frame::new()
+                            .fill(BG_WELL)
+                            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                            .corner_radius(10.0)
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                for row in 0..grid_rows {
+                                    ui.columns(grid_cols, |c| {
+                                        for col_idx in 0..grid_cols {
+                                            let dir = row + col_idx * grid_rows;
+                                            let g = active_q15[dir] as f32 / 32768.0;
+                                            let pct = (g - 1.0) * 100.0;
+                                            let col = if pct > 1.5 {
+                                                ACCENT_GREEN_TEXT
+                                            } else if pct < -1.5 {
+                                                ACCENT_AMBER_TEXT
+                                            } else {
+                                                TEXT_PRIMARY
+                                            };
+                                            c[col_idx].horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("{:<3}", DIR16_NAMES[dir]))
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(if dir % 2 == 0 { TEXT_SECONDARY } else { TEXT_TERTIARY }),
+                                                );
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!("{g:.3}x"))
+                                                            .monospace()
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(col),
+                                                    );
+                                                });
+                                            });
+                                        }
+                                    });
+                                    if row + 1 < grid_rows {
+                                        ui.add_space(6.0);
+                                    }
+                                }
+                            });
+                    };
+                    if avail_w >= 760.0 {
+                        ui.columns(2, |cols| {
+                            let w0 = cols[0].available_width().max(240.0);
+                            draw_live_pv_polar(&mut cols[0], Vec2::new(w0, 240.0), &active_q15, active_on);
+                            cols[1].vertical(draw_gain_grid);
+                        });
+                    } else {
+                        let w0 = ui.available_width().max(240.0);
+                        draw_live_pv_polar(ui, Vec2::new(w0, 230.0), &active_q15, active_on);
+                        ui.add_space(12.0);
+                        draw_gain_grid(ui);
+                    }
+                });
+                ui.add_space(14.0);
+            }
+
+            // Logged Baseline Sessions Card
+            if !st.long_term_store.runs.is_empty() {
+                let mut delete_id: Option<u64> = None;
+                let mut clear_all = false;
+                let cur_cm360 = st.current_cm360();
+                card(ui, |ui| {
+                    ui.collapsing(
+                        egui::RichText::new(format!("Logged Sessions ({n_runs})"))
+                            .size(13.5)
+                            .strong(),
+                        |ui| {
+                            ui.add_space(6.0);
+                            egui::Frame::new()
+                                .fill(BG_WELL)
+                                .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                                .corner_radius(8.0)
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    for (idx, run) in st.long_term_store.runs.iter().enumerate().rev() {
+                                        let cm_mismatch = (run.cm360 - cur_cm360).abs() > 1.5;
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!("#{}", idx + 1))
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&run.timestamp)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} flicks · {:.0} ms TTK · {:.1}% spread · {:.1} cm/360°",
+                                                    run.flick_trials.len(),
+                                                    run.med_ttk_ms,
+                                                    run.angle_spread_pct,
+                                                    run.cm360
+                                                ))
+                                                .size(11.2)
+                                                .color(if cm_mismatch { ACCENT_AMBER_TEXT } else { TEXT_SECONDARY }),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new("Remove")
+                                                                    .size(10.5)
+                                                                    .color(ACCENT_RED),
+                                                            )
+                                                            .frame(false),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        delete_id = Some(run.id);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        if idx > 0 {
+                                            ui.add_space(3.0);
+                                        }
+                                    }
+                                });
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                let clear_lbl = if st.lt_confirm_clear {
+                                    "Click Again to Clear All"
+                                } else {
+                                    "Clear All Sessions"
+                                };
+                                if secondary_button(ui, clear_lbl, true).clicked() {
+                                    if st.lt_confirm_clear {
+                                        clear_all = true;
+                                        st.lt_confirm_clear = false;
+                                    } else {
+                                        st.lt_confirm_clear = true;
+                                    }
+                                }
+                                if st.lt_confirm_clear && secondary_button(ui, "Cancel", true).clicked() {
+                                    st.lt_confirm_clear = false;
+                                }
+                            });
+                        },
+                    );
+                });
+                if let Some(id) = delete_id {
+                    st.long_term_store.runs.retain(|r| r.id != id);
+                    st.save_long_term_to_disk();
+                    st.recompute_long_term(true);
+                    st.status_msg = "Removed session from Long-Term Baseline.".into();
+                } else if clear_all {
+                    st.long_term_store.runs.clear();
+                    st.save_long_term_to_disk();
+                    st.recompute_long_term(false);
+                    st.status_msg = "Cleared all Long-Term Baseline sessions.".into();
                 }
             }
-        });
+        }
 
-        ui.add_space(10.0);
-
-        match st.polar_mode {
-            PolarMode::LongTermBenchmark => {
+        PolarSubTab::Setup => {
+            // 1. Game & Sensitivity
+            card(ui, |ui| {
                 ui.label(
-                    egui::RichText::new("Keep Polar Aim completely off and log short 3x8 runs (24 targets) spread over several days. Works without custom firmware so you can build your baseline now and apply it later.")
-                        .size(12.0)
+                    egui::RichText::new("Game & Sensitivity")
+                        .size(14.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(10.0);
+                let mut cfg_changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    if has_live_dpi {
+                        status_pill(
+                            ui,
+                            &format!("{} DPI · Live", st.dpi),
+                            ACCENT_GREEN,
+                            ACCENT_GREEN_TEXT,
+                        );
+                    } else {
+                        let mut dpi_u32 = st.dpi as u32;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut dpi_u32)
+                                    .range(100..=32000)
+                                    .speed(50.0)
+                                    .suffix(" DPI"),
+                            )
+                            .changed()
+                        {
+                            st.dpi = dpi_u32 as u16;
+                            cfg_changed = true;
+                        }
+                    }
+                    ui.add_space(8.0);
+
+                    egui::ComboBox::from_id_salt("game_preset_combo")
+                        .selected_text(st.game.name())
+                        .show_ui(ui, |ui| {
+                            for g in GamePreset::ALL {
+                                if ui.selectable_value(&mut st.game, g, g.name()).clicked() {
+                                    st.in_game_sens = g.default_sens();
+                                    st.fov_deg = g.default_fov();
+                                    cfg_changed = true;
+                                }
+                            }
+                        });
+
+                    ui.add_space(6.0);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut st.in_game_sens)
+                                .range(0.01..=200.0)
+                                .speed(0.02)
+                                .max_decimals(3)
+                                .prefix(if st.game == GamePreset::CustomCm360 { "" } else { "Sens " })
+                                .suffix(if st.game == GamePreset::CustomCm360 { " cm" } else { "" }),
+                        )
+                        .changed()
+                    {
+                        cfg_changed = true;
+                    }
+                    if ui
+                        .add(egui::DragValue::new(&mut st.fov_deg).range(60.0..=130.0).prefix("FOV ").suffix("°"))
+                        .changed()
+                    {
+                        cfg_changed = true;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        status_pill(
+                            ui,
+                            &format!("{:.1} cm / 360°", st.current_cm360()),
+                            ACCENT_BLUE,
+                            ACCENT_BLUE_TEXT,
+                        );
+                    });
+                });
+                if cfg_changed {
+                    let mut app_cfg = AppConfig::load();
+                    app_cfg.game_name = st.game.name().to_string();
+                    app_cfg.in_game_sens = st.in_game_sens;
+                    app_cfg.fov_deg = st.fov_deg;
+                    app_cfg.manual_dpi = st.dpi;
+                    app_cfg.save();
+                }
+            });
+
+            ui.add_space(14.0);
+
+            // 2. Curve Tuning
+            card(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Curve Tuning")
+                        .size(14.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(8.0);
+                let mut refit = false;
+                ui.horizontal_wrapped(|ui| {
+                    if mini_toggle(ui, &mut st.fit_opts.adjust_global_sens, "Auto-adjust overall sensitivity") {
+                        refit = true;
+                    }
+                    ui.add_space(8.0);
+                    if mini_toggle(ui, &mut st.include_rotation, "Sensor Rotation") {
+                        refit = true;
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(egui::Slider::new(&mut st.fit_opts.global_scale_override, 0.75..=1.35).text("Global Scale x")).changed() {
+                        refit = true;
+                    }
+                    if ui.add(egui::Slider::new(&mut st.fit_opts.strength, 0.0..=1.2).text("Strength")).changed() {
+                        refit = true;
+                    }
+                    if ui.add(egui::Slider::new(&mut st.fit_opts.smooth_lambda, 0.05..=1.0).text("Smoothness")).changed() {
+                        refit = true;
+                    }
+                });
+                ui.add_space(10.0);
+                let push_resp = primary_button(ui, "Push Curve Live", has_custom_fw);
+                if push_resp.clicked() {
+                    st.draft_pv.enabled = 1;
+                    worker.send(HidCmd::SetPureVector(st.draft_pv));
+                } else if !has_custom_fw {
+                    push_resp.on_disabled_hover_text("Requires custom firmware on the G6 HE 8K.");
+                }
+                if refit {
+                    st.refit_baseline();
+                }
+            });
+
+            ui.add_space(14.0);
+
+            // 3. Quick Calibration (Single-Session Pipeline)
+            card(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Quick Calibration (Single-Session)")
+                        .size(14.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    egui::RichText::new("Optional rapid 5-step session if you want to fit & refine a curve in one sitting instead of multi-day runs.")
+                        .size(11.5)
                         .color(TEXT_SECONDARY),
                 );
                 ui.add_space(10.0);
-
-                let has_lt = st.long_term_fit.is_some();
-                let has_curve = has_lt || st.draft_pv.gain_q15.iter().any(|&q| q != 32768);
-                ui.horizontal_wrapped(|ui| {
-                    if primary_button(ui, "Start 3x8 Run (Polar Aim Off)", true).clicked() {
-                        st.start_step(&ctx, RunPurpose::LongTermBaseline, worker, has_custom_fw);
-                    }
-                    ui.add_space(4.0);
-                    let apply_resp = secondary_button(ui, "Apply Multi-Day Curve", has_lt && has_custom_fw);
-                    if apply_resp.clicked() {
-                        if let Some(fit) = &st.long_term_fit {
-                            let mut fw_cfg = fit_to_fw_config(fit, st.include_rotation);
-                            fw_cfg.enabled = 1;
-                            st.draft_pv = fw_cfg;
-                            worker.send(HidCmd::SetPureVector(st.draft_pv));
-                            st.save_session_to_disk();
-                            st.status_msg = format!(
-                                "Multi-day curve ({} runs) applied live. Run Blind A/B to verify whether it improves your aim.",
-                                st.long_term_store.runs.len()
-                            );
-                        }
-                    } else if !has_custom_fw {
-                        apply_resp.on_disabled_hover_text(
-                            "Requires custom firmware on the G6 HE 8K. Your multi-day runs are saved locally and ready whenever you flash.",
-                        );
-                    }
-                    ui.add_space(4.0);
-                    let ab_resp = secondary_button(ui, "Run Blind A/B", has_curve && has_custom_fw);
-                    if ab_resp.clicked() {
-                        if let Some(fit) = &st.long_term_fit {
-                            let fw_cfg = fit_to_fw_config(fit, st.include_rotation);
-                            st.draft_pv = fw_cfg;
-                        }
-                        st.start_step(&ctx, RunPurpose::BlindAB, worker, has_custom_fw);
-                    } else if !has_custom_fw {
-                        ab_resp.on_disabled_hover_text(
-                            "Blind A/B requires custom firmware so the mouse can silently switch Polar Aim ON and OFF between bursts.",
-                        );
-                    }
-                });
-            }
-            PolarMode::QuickCalibration => {
                 ui.horizontal_wrapped(|ui| {
                     segmented_control(
                         ui,
@@ -1103,8 +1624,6 @@ pub fn show_aim_trainer_tab(
                         ],
                     );
                     ui.add_space(6.0);
-                    let has_curve = st.baseline_fit.is_some()
-                        || st.draft_pv.gain_q15.iter().any(|&q| q != 32768);
                     let can_run = match st.selected_step {
                         RunPurpose::BaselineCal => true,
                         RunPurpose::Warmup1 | RunPurpose::Round2Residual | RunPurpose::FinalCompare => {
@@ -1118,606 +1637,19 @@ pub fn show_aim_trainer_tab(
                         st.start_step(&ctx, st.selected_step, worker, has_custom_fw);
                     }
                 });
-
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    let desc = match st.selected_step {
-                        RunPurpose::BaselineCal => "Single-session baseline with Polar Aim off, then builds a curve immediately.",
-                        RunPurpose::Warmup1 => "Quick 8-target warmup with your new curve active before refining.",
-                        RunPurpose::Round2Residual => "Repeats the test with your curve active to smooth out remaining bias.",
-                        RunPurpose::Warmup2 => "Quick 8-target warmup with your refined curve active.",
-                        RunPurpose::FinalCompare => "Repeats the test with your final curve active to check before vs after.",
-                        RunPurpose::BlindAB => "Single-blind counterbalanced ABBA test (4x8 matched targets) to check if Polar Aim beats raw aim.",
-                        RunPurpose::LongTermBaseline => "3x8 baseline run with Polar Aim off.",
-                    };
-                    ui.label(egui::RichText::new(desc).size(12.0).color(TEXT_SECONDARY));
-                    if st.selected_step != RunPurpose::BlindAB {
-                        ui.add_space(10.0);
-                        ui.label(egui::RichText::new("Targets").size(11.5).color(TEXT_TERTIARY))
-                            .on_hover_text("Targets per calibration run, split into 8-target bursts with mouse re-center breaks.");
+                ui.add_space(8.0);
+                if st.selected_step != RunPurpose::BlindAB {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("Targets").size(11.5).color(TEXT_TERTIARY));
                         segmented_control(ui, &mut st.reps_per_amp, &[(2, "16"), (3, "24"), (4, "32")]);
                         ui.add_space(4.0);
                         mini_toggle(ui, &mut st.include_tracking, "+ Tracking");
-                    }
-                });
-            }
-        }
-
-        if !st.status_msg.is_empty() {
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(&st.status_msg).size(12.0).color(ACCENT_GREEN));
-        }
-    });
-
-    ui.add_space(14.0);
-
-    // Analytics & Charts (mode-aware)
-    let has_ab = st.ab_off_fit.is_some() && st.ab_on_fit.is_some();
-    let (bef, aft, before_label, after_label, has_any_fit): (
-        Option<&PureVectorFit>,
-        Option<&PureVectorFit>,
-        String,
-        String,
-        bool,
-    ) = match st.polar_mode {
-        PolarMode::LongTermBenchmark => {
-            let n_runs = st.long_term_store.runs.len();
-            let n_days = st.long_term_distinct_days();
-            let lt_lbl = format!(
-                "Long-Term Baseline ({n_runs} {} · {n_days} {})",
-                if n_runs == 1 { "run" } else { "runs" },
-                if n_days == 1 { "day" } else { "days" }
-            );
-            if st.lt_view == LongTermView::BlindAB && has_ab {
-                (
-                    st.ab_off_fit.as_ref(),
-                    st.ab_on_fit.as_ref(),
-                    "Blind A/B · OFF".into(),
-                    "Blind A/B · ON".into(),
-                    true,
-                )
-            } else if st.long_term_fit.is_some() {
-                (st.long_term_fit.as_ref(), None, lt_lbl, String::new(), true)
-            } else if has_ab {
-                (
-                    st.ab_off_fit.as_ref(),
-                    st.ab_on_fit.as_ref(),
-                    "Blind A/B · OFF".into(),
-                    "Blind A/B · ON".into(),
-                    true,
-                )
-            } else {
-                (None, None, String::new(), String::new(), false)
-            }
-        }
-        PolarMode::QuickCalibration => {
-            let has_any = st.baseline_fit.is_some()
-                || st.round2_fit.is_some()
-                || st.final_fit.is_some()
-                || has_ab;
-            if !has_any {
-                (None, None, String::new(), String::new(), false)
-            } else {
-                let (b, a, bl, al) = match st.compare_view {
-                    CompareView::BlindAB if has_ab => (
-                        st.ab_off_fit.as_ref(),
-                        st.ab_on_fit.as_ref(),
-                        "Blind A/B · OFF",
-                        "Blind A/B · ON",
-                    ),
-                    CompareView::Final if st.final_fit.is_some() => (
-                        st.baseline_fit.as_ref(),
-                        st.final_fit.as_ref(),
-                        "Baseline (Off)",
-                        "Final (Polar Aim On)",
-                    ),
-                    CompareView::Round2 if st.round2_fit.is_some() => (
-                        st.baseline_fit.as_ref(),
-                        st.round2_fit.as_ref(),
-                        "Baseline (Off)",
-                        "Round 2 · Refine",
-                    ),
-                    _ if has_ab => (
-                        st.ab_off_fit.as_ref(),
-                        st.ab_on_fit.as_ref(),
-                        "Blind A/B · OFF",
-                        "Blind A/B · ON",
-                    ),
-                    _ if st.final_fit.is_some() => (
-                        st.baseline_fit.as_ref(),
-                        st.final_fit.as_ref(),
-                        "Baseline (Off)",
-                        "Final (Polar Aim On)",
-                    ),
-                    _ if st.round2_fit.is_some() => (
-                        st.baseline_fit.as_ref(),
-                        st.round2_fit.as_ref(),
-                        "Baseline (Off)",
-                        "Round 2 · Refine",
-                    ),
-                    _ => (st.baseline_fit.as_ref(), None, "Baseline (Off)", ""),
-                };
-                (b, a, bl.into(), al.into(), true)
-            }
-        }
-    };
-
-    if has_any_fit {
-        let vs_ref = if before_label.starts_with("Blind") { "vs OFF" } else { "vs Baseline" };
-
-        // Explicit Comparison Context Bar
-        ui.horizontal_wrapped(|ui| {
-            if bef.is_some() && aft.is_some() {
-                ui.label(egui::RichText::new("Comparing:").size(12.0).color(TEXT_SECONDARY));
-                status_pill(ui, &before_label, ACCENT_RED, ACCENT_RED);
-                ui.label(egui::RichText::new("->").size(12.5).color(TEXT_TERTIARY));
-                status_pill(ui, &after_label, ACCENT_GREEN, ACCENT_GREEN_TEXT);
-                if before_label.starts_with("Blind") && !st.ab_order_text.is_empty() {
-                    ui.label(
-                        egui::RichText::new(format!("({})", st.ab_order_text))
-                            .monospace()
-                            .size(11.0)
-                            .color(TEXT_TERTIARY),
-                    );
-                }
-            } else {
-                status_pill(ui, &before_label, ACCENT_RED, ACCENT_RED);
-                if st.polar_mode == PolarMode::QuickCalibration {
-                    ui.label(
-                        egui::RichText::new("Run Step 3 Refine, Step 5 Compare, or Blind A/B to measure before vs after.")
-                            .size(11.5)
-                            .color(TEXT_TERTIARY),
-                    );
-                }
-            }
-
-            if st.polar_mode == PolarMode::LongTermBenchmark {
-                if st.long_term_fit.is_some() && has_ab {
-                    ui.add_space(6.0);
-                    segmented_control(
-                        ui,
-                        &mut st.lt_view,
-                        &[
-                            (LongTermView::Baseline, "Long-Term Baseline"),
-                            (LongTermView::BlindAB, "Blind A/B"),
-                        ],
-                    );
-                }
-            } else if bef.is_some() && aft.is_some() {
-                let mut views: Vec<(CompareView, &str)> = Vec::new();
-                if st.round2_fit.is_some() {
-                    views.push((CompareView::Round2, "Refine"));
-                }
-                if st.final_fit.is_some() {
-                    views.push((CompareView::Final, "Final"));
-                }
-                if has_ab {
-                    views.push((CompareView::BlindAB, "Blind A/B"));
-                }
-                if views.len() >= 2 {
-                    ui.add_space(6.0);
-                    segmented_control(ui, &mut st.compare_view, &views);
-                }
-            }
-
-            ui.add_space(6.0);
-            mini_toggle(ui, &mut st.show_gain_overlay, "Show Gain Curve");
-        });
-        ui.add_space(10.0);
-
-        // Responsive KPI grid
-        let kpi_items: Vec<(&str, String, String, Color32)> = match (bef, aft) {
-            (Some(b), Some(a)) => {
-                let dsp = a.dir_ratio_spread_pct - b.dir_ratio_spread_pct;
-                let dttk = a.med_ttk_ms - b.med_ttk_ms;
-                let dom = a.one_motion_pct - b.one_motion_pct;
-                let dhit = a.first_shot_hit_pct - b.first_shot_hit_pct;
-                vec![
-                    (
-                        "Angle Spread",
-                        format!("{:.1}% -> {:.1}%", b.dir_ratio_spread_pct, a.dir_ratio_spread_pct),
-                        format!(
-                            "{dsp:+.1}% {} {vs_ref}",
-                            if dsp <= 0.0 { "tighter" } else { "wider" }
-                        ),
-                        if dsp <= 0.0 { ACCENT_GREEN } else { ACCENT_AMBER },
-                    ),
-                    (
-                        "Median TTK",
-                        format!("{:.0} -> {:.0} ms", b.med_ttk_ms, a.med_ttk_ms),
-                        format!(
-                            "{dttk:+.0} ms {} {vs_ref}",
-                            if dttk <= 0.0 { "faster" } else { "slower" }
-                        ),
-                        if dttk <= 0.0 { ACCENT_GREEN } else { ACCENT_AMBER },
-                    ),
-                    (
-                        "One-Motion Flicks",
-                        format!("{:.0}% -> {:.0}%", b.one_motion_pct, a.one_motion_pct),
-                        format!(
-                            "{dom:+.0}% {} {vs_ref}",
-                            if dom >= 0.0 { "better" } else { "worse" }
-                        ),
-                        if dom >= 0.0 { ACCENT_GREEN } else { ACCENT_AMBER },
-                    ),
-                    (
-                        "1st-Shot Accuracy",
-                        format!("{:.1}% -> {:.1}%", b.first_shot_hit_pct, a.first_shot_hit_pct),
-                        format!(
-                            "{dhit:+.1}% {} {vs_ref}",
-                            if dhit >= 0.0 { "better" } else { "worse" }
-                        ),
-                        if dhit >= 0.0 { ACCENT_GREEN } else { ACCENT_AMBER },
-                    ),
-                ]
-            }
-            (Some(b), None) => {
-                let fourth = if st.polar_mode == PolarMode::LongTermBenchmark {
-                    if let Some(r) = st.long_term_repeatability {
-                        let (sub, col) = if r >= 0.55 {
-                            ("Repeatable directional bias".to_string(), ACCENT_GREEN)
-                        } else if r >= 0.25 {
-                            ("Keep adding runs over more days".to_string(), ACCENT_AMBER)
-                        } else {
-                            ("Mostly session noise so far".to_string(), ACCENT_RED)
-                        };
-                        ("Cross-Run Consistency", format!("r = {r:+.2}"), sub, col)
-                    } else {
-                        (
-                            "Cross-Run Consistency",
-                            "Need 2+ runs".to_string(),
-                            "Log runs across multiple days".to_string(),
-                            ACCENT_BLUE,
-                        )
-                    }
-                } else {
-                    (
-                        "Global Bias",
-                        format!("{:+.1}%", b.global_bias_pct),
-                        format!("Suggested {:.2}x sens", b.recommended_global_scale),
-                        if b.global_bias_pct.abs() > 3.0 { ACCENT_AMBER } else { ACCENT_GREEN },
-                    )
-                };
-                vec![
-                    (
-                        "Angle Spread",
-                        format!("{:.1}%", b.dir_ratio_spread_pct),
-                        format!("Anisotropy {:.1}% (lower = even)", b.anisotropy_pct),
-                        ACCENT_AMBER,
-                    ),
-                    (
-                        "Median TTK",
-                        format!("{:.0} ms", b.med_ttk_ms),
-                        format!("Micro-adjust {:.0} ms", b.med_micro_ms),
-                        ACCENT_BLUE,
-                    ),
-                    (
-                        "One-Motion Flicks",
-                        format!("{:.0}%", b.one_motion_pct),
-                        format!("{}/{} valid flicks", b.n_flicks_valid, b.n_flicks_total),
-                        ACCENT_GREEN,
-                    ),
-                    fourth,
-                ]
-            }
-            _ => Vec::new(),
-        };
-
-        if !kpi_items.is_empty() {
-            if avail_w >= 760.0 {
-                ui.columns(4, |cols| {
-                    for (i, (title, val, sub, col)) in kpi_items.iter().enumerate() {
-                        metric_tile(&mut cols[i], title, val, sub, *col);
-                    }
-                });
-            } else if avail_w >= 400.0 {
-                for chunk in kpi_items.chunks(2) {
-                    ui.columns(2, |cols| {
-                        for (i, (title, val, sub, col)) in chunk.iter().enumerate() {
-                            metric_tile(&mut cols[i], title, val, sub, *col);
-                        }
                     });
-                    ui.add_space(8.0);
-                }
-            } else {
-                for (title, val, sub, col) in &kpi_items {
-                    metric_tile(ui, title, val, sub, *col);
-                    ui.add_space(6.0);
-                }
-            }
-        }
-
-        ui.add_space(14.0);
-        if avail_w >= 880.0 {
-            ui.columns(2, |cols| {
-                let w0 = cols[0].available_width().max(260.0);
-                draw_polar_chart(&mut cols[0], Vec2::new(w0, 390.0), bef, aft, &before_label, &after_label, st.show_gain_overlay);
-                let w1 = cols[1].available_width().max(280.0);
-                draw_bias_bar_chart(&mut cols[1], Vec2::new(w1, 390.0), bef, aft, &before_label, &after_label);
-            });
-        } else {
-            let w_full = ui.available_width().max(260.0);
-            draw_polar_chart(ui, Vec2::new(w_full, 360.0), bef, aft, &before_label, &after_label, st.show_gain_overlay);
-            ui.add_space(12.0);
-            draw_bias_bar_chart(ui, Vec2::new(w_full, 380.0), bef, aft, &before_label, &after_label);
-        }
-
-        ui.add_space(14.0);
-    } else {
-        // Empty-state live curve preview
-        let (active_q15, active_on, hw_calls) = match &snap.pv_status {
-            Some(p) => (p.config.gain_q15, p.config.enabled != 0, Some(p.calls)),
-            None => (st.draft_pv.gain_q15, st.draft_pv.enabled != 0, None),
-        };
-        card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(if has_custom_fw { "Active Mouse Curve" } else { "Baseline Preview" })
-                        .size(15.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                if snap.pv_status.is_some() {
-                    let can_rram = snap.ci_status.as_ref().map(|c| c.layout_ver >= 17).unwrap_or(false);
-                    if can_rram {
-                        status_pill(ui, "Saved on mouse", ACCENT_GREEN, ACCENT_GREEN_TEXT);
-                    } else {
-                        status_pill(ui, "Live in RAM", ACCENT_BLUE, ACCENT_BLUE_TEXT);
-                    }
-                }
-                if let Some(calls) = hw_calls {
-                    status_pill(
-                        ui,
-                        &format!("{:.1}k sensor polls", calls as f64 / 1000.0),
-                        ACCENT_GREEN,
-                        ACCENT_GREEN_TEXT,
-                    );
-                } else {
-                    status_pill(ui, "No runs yet", ACCENT_AMBER, ACCENT_AMBER_TEXT);
                 }
             });
-            ui.add_space(12.0);
-
-            let hint = if st.polar_mode == PolarMode::LongTermBenchmark {
-                "Click Start 3x8 Run (Polar Aim Off) above to log your first baseline run."
-            } else {
-                "Run Step 1 Baseline above to measure all 16 directions."
-            };
-
-            let draw_gain_grid = |ui: &mut egui::Ui| {
-                ui.label(
-                    egui::RichText::new("All 16 Hardware Direction Gains (22.5° spacing)")
-                        .size(11.5)
-                        .color(TEXT_SECONDARY),
-                );
-                ui.add_space(8.0);
-                let grid_cols = if ui.available_width() >= 360.0 { 4 } else { 2 };
-                let grid_rows = 16 / grid_cols;
-                egui::Frame::new()
-                    .fill(BG_WELL)
-                    .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
-                    .corner_radius(10.0)
-                    .inner_margin(egui::Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        for row in 0..grid_rows {
-                            ui.columns(grid_cols, |c| {
-                                for col_idx in 0..grid_cols {
-                                    let dir = row + col_idx * grid_rows;
-                                    let g = active_q15[dir] as f32 / 32768.0;
-                                    let pct = (g - 1.0) * 100.0;
-                                    let col = if pct > 1.5 {
-                                        ACCENT_GREEN_TEXT
-                                    } else if pct < -1.5 {
-                                        ACCENT_AMBER_TEXT
-                                    } else {
-                                        TEXT_PRIMARY
-                                    };
-                                    c[col_idx].horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("{:<3}", DIR16_NAMES[dir]))
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(if dir % 2 == 0 { TEXT_SECONDARY } else { TEXT_TERTIARY }),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(format!("{g:.3}x"))
-                                                        .monospace()
-                                                        .size(11.0)
-                                                        .strong()
-                                                        .color(col),
-                                                );
-                                            },
-                                        );
-                                    });
-                                }
-                            });
-                            if row + 1 < grid_rows {
-                                ui.add_space(6.0);
-                            }
-                        }
-                    });
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new(hint)
-                        .size(11.5)
-                        .color(TEXT_TERTIARY),
-                );
-            };
-
-            if avail_w >= 760.0 {
-                ui.columns(2, |cols| {
-                    let w0 = cols[0].available_width().max(240.0);
-                    draw_live_pv_polar(&mut cols[0], Vec2::new(w0, 240.0), &active_q15, active_on);
-                    cols[1].vertical(draw_gain_grid);
-                });
-            } else {
-                let w0 = ui.available_width().max(240.0);
-                draw_live_pv_polar(ui, Vec2::new(w0, 230.0), &active_q15, active_on);
-                ui.add_space(12.0);
-                draw_gain_grid(ui);
-            }
-        });
-        ui.add_space(14.0);
-    }
-
-    // Long-Term Benchmark Run History Card
-    if st.polar_mode == PolarMode::LongTermBenchmark && !st.long_term_store.runs.is_empty() {
-        let mut delete_id: Option<u64> = None;
-        let mut clear_all = false;
-        let n_runs = st.long_term_store.runs.len();
-        let cur_cm360 = st.current_cm360();
-        card(ui, |ui| {
-            ui.collapsing(
-                egui::RichText::new(format!("Logged Baseline Runs ({n_runs})"))
-                    .size(13.5)
-                    .strong(),
-                |ui| {
-                    ui.add_space(6.0);
-                    egui::Frame::new()
-                        .fill(BG_WELL)
-                        .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
-                        .corner_radius(8.0)
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            for (idx, run) in st.long_term_store.runs.iter().enumerate().rev() {
-                                let cm_mismatch = (run.cm360 - cur_cm360).abs() > 1.5;
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("#{}", idx + 1))
-                                            .monospace()
-                                            .size(11.5)
-                                            .strong()
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(&run.timestamp)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{} flicks · {:.0} ms TTK · {:.1}% spread · {:.1} cm/360°",
-                                            run.flick_trials.len(),
-                                            run.med_ttk_ms,
-                                            run.angle_spread_pct,
-                                            run.cm360
-                                        ))
-                                        .size(11.2)
-                                        .color(if cm_mismatch { ACCENT_AMBER_TEXT } else { TEXT_SECONDARY }),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new("Remove")
-                                                            .size(10.5)
-                                                            .color(ACCENT_RED),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
-                                                delete_id = Some(run.id);
-                                            }
-                                        },
-                                    );
-                                });
-                                if idx > 0 {
-                                    ui.add_space(3.0);
-                                }
-                            }
-                        });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let clear_lbl = if st.lt_confirm_clear {
-                            "Click Again to Clear All Runs"
-                        } else {
-                            "Clear All Runs"
-                        };
-                        if secondary_button(ui, clear_lbl, true).clicked() {
-                            if st.lt_confirm_clear {
-                                clear_all = true;
-                                st.lt_confirm_clear = false;
-                            } else {
-                                st.lt_confirm_clear = true;
-                            }
-                        }
-                        if st.lt_confirm_clear && secondary_button(ui, "Cancel", true).clicked() {
-                            st.lt_confirm_clear = false;
-                        }
-                    });
-                },
-            );
-        });
-        if let Some(id) = delete_id {
-            st.long_term_store.runs.retain(|r| r.id != id);
-            st.save_long_term_to_disk();
-            st.recompute_long_term(true);
-            st.status_msg = "Removed run from Long-Term Baseline.".into();
-        } else if clear_all {
-            st.long_term_store.runs.clear();
-            st.save_long_term_to_disk();
-            st.recompute_long_term(false);
-            st.status_msg = "Cleared all Long-Term Baseline runs.".into();
         }
-        ui.add_space(14.0);
     }
-
-    // Collapsible Sensitivity & Global Scale Card
-    card(ui, |ui| {
-        let mut refit = false;
-        ui.collapsing(
-            egui::RichText::new("Global Sensitivity & Curve Tuning").size(13.5).strong(),
-            |ui| {
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    if mini_toggle(ui, &mut st.fit_opts.adjust_global_sens, "Auto-adjust overall sensitivity") {
-                        refit = true;
-                    }
-                    ui.add_space(8.0);
-                    if mini_toggle(ui, &mut st.include_rotation, "Sensor Rotation") {
-                        refit = true;
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add(egui::Slider::new(&mut st.fit_opts.global_scale_override, 0.75..=1.35).text("Global Scale x")).changed() {
-                        refit = true;
-                    }
-                    if ui.add(egui::Slider::new(&mut st.fit_opts.strength, 0.0..=1.2).text("Strength")).changed() {
-                        refit = true;
-                    }
-                    if ui.add(egui::Slider::new(&mut st.fit_opts.smooth_lambda, 0.05..=1.0).text("Smoothness")).changed() {
-                        refit = true;
-                    }
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let push_resp = primary_button(ui, "Push Curve Live", has_custom_fw);
-                    if push_resp.clicked() {
-                        st.draft_pv.enabled = 1;
-                        worker.send(HidCmd::SetPureVector(st.draft_pv));
-                    } else if !has_custom_fw {
-                        push_resp.on_disabled_hover_text("Requires custom firmware on the G6 HE 8K.");
-                    }
-                });
-            },
-        );
-        if refit {
-            st.refit_baseline();
-        }
-    });
 }
-
 fn show_3d_viewport(
     ui: &mut egui::Ui,
     st: &mut AimTrainerState,

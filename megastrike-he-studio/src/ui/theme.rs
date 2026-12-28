@@ -414,25 +414,39 @@ pub fn status_pill(ui: &mut Ui, text: &str, bg_tint: Color32, text_col: Color32)
 
 /// Smoothly animated Apple-style pill toggle switch.
 pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
+    toggle_switch_enabled(ui, on, true)
+}
+
+/// Smoothly animated Apple-style pill toggle switch with explicit disabled (greyed-out) state.
+pub fn toggle_switch_enabled(ui: &mut Ui, on: &mut bool, enabled: bool) -> Response {
     let desired = Vec2::new(44.0, 24.0);
-    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
-    if resp.clicked() {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, mut resp) = ui.allocate_exact_size(desired, sense);
+    if enabled && resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
     let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
     let r = rect.height() * 0.5;
-    let bg = Color32::from_rgb(
-        (50.0 + (ACCENT_GREEN.r() as f32 - 50.0) * how_on) as u8,
-        (56.0 + (ACCENT_GREEN.g() as f32 - 56.0) * how_on) as u8,
-        (72.0 + (ACCENT_GREEN.b() as f32 - 72.0) * how_on) as u8,
-    );
+    let bg = if enabled {
+        Color32::from_rgb(
+            (50.0 + (ACCENT_GREEN.r() as f32 - 50.0) * how_on) as u8,
+            (56.0 + (ACCENT_GREEN.g() as f32 - 56.0) * how_on) as u8,
+            (72.0 + (ACCENT_GREEN.b() as f32 - 72.0) * how_on) as u8,
+        )
+    } else {
+        Color32::from_rgb(30, 33, 42)
+    };
     let p = ui.painter();
     p.rect_filled(rect, r, bg);
     let thumb_x = egui::lerp((rect.left() + r)..=(rect.right() - r), how_on);
     let center = Pos2::new(thumb_x, rect.center().y);
-    p.circle_filled(center + Vec2::new(0.0, 1.0), r - 2.5, Color32::from_black_alpha(55));
-    p.circle_filled(center, r - 2.5, Color32::WHITE);
+    if enabled {
+        p.circle_filled(center + Vec2::new(0.0, 1.0), r - 2.5, Color32::from_black_alpha(55));
+        p.circle_filled(center, r - 2.5, Color32::WHITE);
+    } else {
+        p.circle_filled(center, r - 2.5, Color32::from_rgb(86, 93, 108));
+    }
     resp
 }
 

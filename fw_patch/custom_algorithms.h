@@ -16,7 +16,7 @@
 
 #define CUSTOM_FW_MAGIC      0x47364845u /* "G6HE" */
 #define CUSTOM_PERSIST_MAGIC 0x47364850u /* "G6HP" — persistent RRAM config record */
-#define CUSTOM_LAYOUT_VER    17u         /* Bump whenever custom_ram_t layout changes */
+#define CUSTOM_LAYOUT_VER    18u         /* Bump whenever custom_ram_t layout changes */
 
 /* =========================================================================
  * 1. CLICK INTENT (Hall Effect Velocity Gate)
@@ -24,7 +24,7 @@
 
 #define CI_HIST_LEN  32u
 #define CI_HIST_MASK (CI_HIST_LEN - 1u)
-#define CI_HIST_STRIDE_US 480u /* ~512 us stride @ 3.9 kHz => ~16.4 ms true lookback */
+#define CI_HIST_STRIDE_US 736u /* ~768 us stride @ 3.9 kHz => ~23.8 ms true lookback */
 #define CI_OPT_REARM_US 15000u /* 15 ms optical re-arm guard after release -> zero double-click */
 
 enum {
@@ -32,13 +32,12 @@ enum {
     CI_STATE_GRACE      = 1,
     CI_STATE_PASSED     = 2,
     CI_STATE_SUPPRESSED = 3,
-    CI_STATE_SHOCK_WAIT = 4, /* High-impulse slam suspect: verifying plunge vs rebound */
 };
 
 typedef struct {
     uint8_t  enabled;            /* 1 = active, 0 = stock pass-through */
     uint8_t  use_raw_mv;         /* 0 = filtered mV (0x20061ad0), 1 = raw mV (0x20061ad4) */
-    uint8_t  depth_override_01;  /* slow-press safety net in 0.01 mm (0 = rely on optical fallback) */
+    uint8_t  act_override_01;    /* custom actuation in 0.01 mm (0 = Keychron Launcher, e.g. 2 = 0.02 mm SUPERSNIPE) */
     uint8_t  optical_fallback;   /* 1 = physical optical switch overrides blocked/slow press (zero double-click) */
     uint16_t window_us;          /* slow-creep lookback window in us (e.g. 8000) */
     uint16_t grace_us;           /* post-cross velocity grace window in us (e.g. 0..1500) */
@@ -217,36 +216,21 @@ static inline uint8_t ci_evaluate_press(
     int32_t vel = ci_compute_vel_mv_s(st, cur_sample_mv, now_us, cfg->window_us);
     st->last_vel_mv_s = vel;
 
-    if (st->state == CI_STATE_IDLE) {
-        if (vel >= cfg->vel_thresh_mv_s) {
-            /* Deliberate click passes HERE with 0.00 ms added latency! */
-            st->state = CI_STATE_PASSED;
-            st->cross_t_us = now_us;
-            st->last_lead_us = 0u; /* silent tap until optical beam breaks */
-            return 1u;
-        }
-        if (cfg->grace_us > 0u) {
-            st->state = CI_STATE_GRACE;
-            st->cross_t_us = now_us;
-        } else {
-            st->state = CI_STATE_SUPPRESSED;
-        }
-        return 0u;
+    if (vel >= cfg->vel_thresh_mv_s) {
+        /* Deliberate click passes HERE with 0.00 ms added latency! */
+        st->state = CI_STATE_PASSED;
+        st->cross_t_us = now_us;
+        st->last_lead_us = 0u; /* silent tap until optical beam breaks */
+        return 1u;
     }
 
-    if (st->state == CI_STATE_GRACE) {
-        if (vel >= cfg->vel_thresh_mv_s) {
-            st->state = CI_STATE_PASSED;
-            st->cross_t_us = now_us;
-            st->last_lead_us = 0u;
-            return 1u;
-        }
-        if ((uint32_t)(now_us - st->cross_t_us) >= cfg->grace_us) {
-            st->state = CI_STATE_SUPPRESSED;
-        }
-        return 0u;
+    if (st->state == CI_STATE_IDLE && cfg->grace_us > 0u) {
+        st->state = CI_STATE_GRACE;
+        st->cross_t_us = now_us;
+    } else if (st->state == CI_STATE_IDLE
+               || (uint32_t)(now_us - st->cross_t_us) >= cfg->grace_us) {
+        st->state = CI_STATE_SUPPRESSED;
     }
-
     return 0u;
 }
 

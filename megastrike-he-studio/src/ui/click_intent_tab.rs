@@ -1,10 +1,13 @@
 //! Click Intent Tab — clean Apple-inspired UI with 1-click ON/OFF,
 //! segmented presets, focus-safe Hall oscilloscope, and guided visual calibrator.
 
-use crate::hid::{ClickIntentConfig, G6HeDevice, HidCmd, HidSnapshot, HidWorker};
+use crate::hid::{
+    ClickIntentConfig, DeviceMode, G6HeDevice, HidCmd, HidSnapshot, HidWorker,
+    LibinputDebounceState, detect_libinput_debounce, set_libinput_debounce_disabled,
+};
 use crate::math::click_intent::{
-    CalTracePoint, CalibrationEval, ClickEventSummary, evaluate_ci_config, extract_click_events,
-    mv_to_travel_mm, optimize_ci_from_events,
+    CalTracePoint, CalibrationEval, ClickEventSummary, auto_speed_window_ms, check_window_health,
+    evaluate_ci_config, extract_click_events, mv_to_travel_mm, optimize_ci_from_events,
 };
 use crate::ui::charts::{ScopeClickMarker, draw_ci_cal_scatter, draw_hall_scope};
 use crate::ui::theme::{
@@ -16,6 +19,7 @@ use crate::ui::theme::{
 use egui::Vec2;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -80,6 +84,7 @@ impl Default for ScopeBuffer {
 pub struct ClickIntentTabState {
     pub draft: ClickIntentConfig,
     pub preset: CiPresetChoice,
+    pub auto_speed_window: bool,
     pub cal_left_button: bool,
     pub cal_step: CalStep,
     pub cal_step_end: Option<Instant>,
@@ -92,6 +97,10 @@ pub struct ClickIntentTabState {
     pub frozen_log_ids: Option<Vec<u64>>,
     pub dirty_sync: bool,
     pub last_auto_sync: Option<Instant>,
+    pub os_debounce: LibinputDebounceState,
+    pub os_debounce_dismissed: bool,
+    pub os_debounce_err: Option<String>,
+    os_debounce_rx: Option<Receiver<Result<LibinputDebounceState, String>>>,
     pub scope_running: Arc<AtomicBool>,
     pub scope_buf: Arc<Mutex<ScopeBuffer>>,
 }
@@ -101,6 +110,7 @@ impl Default for ClickIntentTabState {
         Self {
             draft: ClickIntentConfig::preset_recommended(),
             preset: CiPresetChoice::Recommended,
+            auto_speed_window: true,
             cal_left_button: true,
             cal_step: CalStep::Idle,
             cal_step_end: None,
@@ -113,6 +123,10 @@ impl Default for ClickIntentTabState {
             frozen_log_ids: None,
             dirty_sync: false,
             last_auto_sync: None,
+            os_debounce: detect_libinput_debounce(),
+            os_debounce_dismissed: false,
+            os_debounce_err: None,
+            os_debounce_rx: None,
             scope_running: Arc::new(AtomicBool::new(false)),
             scope_buf: Arc::new(Mutex::new(ScopeBuffer::default())),
         }
@@ -120,16 +134,40 @@ impl Default for ClickIntentTabState {
 }
 
 impl ClickIntentTabState {
+    fn trigger_os_debounce_change(&mut self, ctx: egui::Context, disable: bool) {
+        if self.os_debounce_rx.is_some() {
+            return;
+        }
+        self.os_debounce_err = None;
+        let (tx, rx) = mpsc::channel();
+        self.os_debounce_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = set_libinput_debounce_disabled(disable);
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
     pub fn sync_preset_from_draft(&mut self) {
         let rec = ClickIntentConfig::preset_recommended();
-        self.preset = if self.draft.vel_thresh_mv_s == rec.vel_thresh_mv_s
-            && self.draft.window_us == rec.window_us
-            && self.draft.rt_gate_repress == rec.rt_gate_repress
-        {
+        let rec_snipe = ClickIntentConfig::preset_recommended_supersnipe();
+        let matches = |p: ClickIntentConfig| {
+            self.draft.act_override_01 == p.act_override_01
+                && self.draft.vel_thresh_mv_s == p.vel_thresh_mv_s
+                && self.draft.window_us == p.window_us
+                && self.draft.rt_gate_repress == p.rt_gate_repress
+        };
+        self.preset = if matches(rec) || matches(rec_snipe) {
             CiPresetChoice::Recommended
         } else {
             CiPresetChoice::Custom
         };
+        let eff_act = if self.draft.act_override_01 > 0 {
+            self.draft.act_override_01 as f32 / 100.0
+        } else {
+            0.10
+        };
+        let expected_us = (auto_speed_window_ms(eff_act, self.draft.vel_thresh_mv_s) * 1000.0).round() as i32;
+        self.auto_speed_window = (self.draft.window_us as i32 - expected_us).abs() <= 500;
     }
 
     pub fn ensure_scope_started(&self) {
@@ -258,6 +296,23 @@ pub fn show_click_intent_tab(
     worker: &HidWorker,
     window_focused: bool,
 ) {
+    // Poll non-blocking pkexec result for Linux libinput debounce toggle
+    if let Some(rx) = &st.os_debounce_rx {
+        if let Ok(res) = rx.try_recv() {
+            st.os_debounce_rx = None;
+            match res {
+                Ok(new_state) => {
+                    st.os_debounce = new_state;
+                    st.os_debounce_err = None;
+                    st.os_debounce_dismissed = false;
+                }
+                Err(e) => {
+                    st.os_debounce_err = Some(e);
+                }
+            }
+        }
+    }
+
     // Advance calibration timer cleanly
     if let Some(end_t) = st.cal_step_end {
         if Instant::now() >= end_t {
@@ -308,7 +363,7 @@ pub fn show_click_intent_tab(
                     .color(TEXT_PRIMARY),
             );
             ui.label(
-                egui::RichText::new("Zero-latency magnetic trigger without misclicks: checks press speed at 3.9 kHz so deliberate clicks fire at 0.10 mm while slow rests fall back to the optical switch.")
+                egui::RichText::new("Fires deliberate clicks at 0.10 mm while slow finger rests fall back to the optical switch.")
                     .size(12.0)
                     .color(TEXT_SECONDARY),
             );
@@ -330,7 +385,7 @@ pub fn show_click_intent_tab(
 
     ui.add_space(14.0);
 
-    // Warn only if the mouse itself is running a 1.0.x firmware older than v1.0.17
+    // Warn only if the mouse itself is running a 1.0.x firmware older than v1.0.18
     let fw_parts: Option<(u32, u32, u32)> = snap.live.fw_version.split('+').next().and_then(|v| {
         let mut it = v.split('.');
         Some((
@@ -340,7 +395,7 @@ pub fn show_click_intent_tab(
         ))
     });
     if let Some((1, 0, patch)) = fw_parts {
-        if patch < 17 {
+        if patch < 18 {
             let ver = &snap.live.fw_version;
             egui::Frame::new()
                 .fill(egui::Color32::from_rgba_unmultiplied(245, 158, 11, 22))
@@ -353,7 +408,7 @@ pub fn show_click_intent_tab(
                         status_pill(ui, "Firmware Update Available", ACCENT_AMBER, ACCENT_AMBER_TEXT);
                         ui.label(
                             egui::RichText::new(format!(
-                                "Mouse is on v{ver}. Plug in via USB cable and flash v1.0.17+0 in Overview to enable instant on-mouse RRAM saving (no re-flashing needed after) and the clean 2000 mV/s defaults."
+                                "Mouse is on v{ver}. Plug in via USB and update to v1.0.18+0 in Overview to enable SUPERSNIPE & custom actuation."
                             ))
                             .size(12.0)
                             .color(TEXT_PRIMARY),
@@ -365,11 +420,6 @@ pub fn show_click_intent_tab(
     }
 
     // Preset Bar (Recommended | Custom) + Live Counters
-    let auto_saved = snap
-        .ci_status
-        .as_ref()
-        .map(|c| c.layout_ver >= 17)
-        .unwrap_or(false);
     card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             let changed = segmented_control(
@@ -382,12 +432,28 @@ pub fn show_click_intent_tab(
             );
             if changed && st.preset == CiPresetChoice::Recommended {
                 let en = st.draft.enabled;
-                st.draft = ClickIntentConfig::preset_recommended();
+                st.draft = if st.draft.is_supersnipe() {
+                    ClickIntentConfig::preset_recommended_supersnipe()
+                } else {
+                    ClickIntentConfig::preset_recommended()
+                };
                 st.draft.enabled = en;
                 worker.send(HidCmd::SetClickIntent(st.draft));
             }
-            if auto_saved {
-                status_pill(ui, "Auto-saved on mouse", ACCENT_GREEN, ACCENT_GREEN_TEXT);
+            if st.draft.is_supersnipe() {
+                status_pill(
+                    ui,
+                    &format!("SUPERSNIPE · {:.2} mm", st.draft.act_override_01 as f32 / 100.0),
+                    ACCENT_BLUE,
+                    ACCENT_BLUE_TEXT,
+                );
+            } else if st.draft.act_override_01 > 0 {
+                status_pill(
+                    ui,
+                    &format!("Custom · {:.2} mm", st.draft.act_override_01 as f32 / 100.0),
+                    ACCENT_PURPLE,
+                    ACCENT_PURPLE_TEXT,
+                );
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -411,64 +477,126 @@ pub fn show_click_intent_tab(
             });
         });
 
-        // Live Keychron Launcher Setup Checklist (Magnetic Trigger @ 0.10 mm / Setting 1 + Rapid Trigger OFF)
-        ui.add_space(10.0);
+        // Show Keychron Launcher setup warning only when connected and settings need adjustment
+        let connected = matches!(
+            snap.live.mode,
+            Some(DeviceMode::AppWired | DeviceMode::AppWireless)
+        );
         let act_ok = snap.live.lmb_actuation_mm > 0.01
             && snap.live.lmb_actuation_mm <= 0.12
             && snap.live.rmb_actuation_mm > 0.01
             && snap.live.rmb_actuation_mm <= 0.12;
         let rt_off = !snap.live.lmb_rt_enabled && !snap.live.rmb_rt_enabled;
-        egui::Frame::new()
-            .fill(BG_WELL)
-            .stroke(egui::Stroke::new(1.0_f32, BORDER_HAIRLINE))
-            .corner_radius(9.0)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("Keychron Launcher Setup:")
-                            .size(11.5)
-                            .strong()
-                            .color(TEXT_SECONDARY),
-                    );
-                    if act_ok {
-                        status_pill(
-                            ui,
-                            &format!(
-                                "Magnetic 0.10 mm (Setting 1) · L {:.2} / R {:.2}",
-                                snap.live.lmb_actuation_mm, snap.live.rmb_actuation_mm
-                            ),
-                            ACCENT_GREEN,
-                            ACCENT_GREEN_TEXT,
-                        );
-                    } else {
-                        status_pill(
-                            ui,
-                            "Set Magnetic Trigger → Actuation 0.10 mm (Setting 1) in Keychron Launcher",
-                            ACCENT_AMBER,
-                            ACCENT_AMBER_TEXT,
-                        );
-                    }
-                    if rt_off {
-                        status_pill(ui, "Rapid Trigger: Off (Recommended)", ACCENT_GREEN, ACCENT_GREEN_TEXT);
-                    } else {
-                        status_pill(
-                            ui,
-                            "Turn Rapid Trigger OFF in Keychron Launcher (Recommended)",
-                            ACCENT_AMBER,
-                            ACCENT_AMBER_TEXT,
-                        );
-                    }
-                    if st.preset == CiPresetChoice::Recommended {
+        if connected && (!act_ok || !rt_off) {
+            ui.add_space(10.0);
+            egui::Frame::new()
+                .fill(BG_WELL)
+                .stroke(egui::Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                .corner_radius(9.0)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            egui::RichText::new("·  Recommended: 2000 mV/s · 8 ms window · Optical Fallback ON (switch to Custom to tune)")
-                                .size(11.0)
-                                .color(TEXT_TERTIARY),
+                            egui::RichText::new("Keychron Launcher Setup:")
+                                .size(11.5)
+                                .strong()
+                                .color(TEXT_SECONDARY),
                         );
+                        if !act_ok {
+                            status_pill(
+                                ui,
+                                "Set Magnetic Trigger to 0.10 mm (Setting 1)",
+                                ACCENT_AMBER,
+                                ACCENT_AMBER_TEXT,
+                            );
+                        }
+                        if !rt_off {
+                            status_pill(
+                                ui,
+                                "Turn Rapid Trigger off",
+                                ACCENT_AMBER,
+                                ACCENT_AMBER_TEXT,
+                            );
+                        }
+                    });
+                });
+        }
+        // Linux libinput OS-level button debounce notification & 1-click override
+        let os_busy = st.os_debounce_rx.is_some();
+        let show_os_banner = match st.os_debounce {
+            LibinputDebounceState::Active => !st.os_debounce_dismissed,
+            LibinputDebounceState::DisabledPendingReplug => true,
+            LibinputDebounceState::Disabled | LibinputDebounceState::NotApplicable => false,
+        };
+        if show_os_banner {
+            ui.add_space(10.0);
+            let is_pending = st.os_debounce == LibinputDebounceState::DisabledPendingReplug;
+            let (fill, stroke) = if is_pending {
+                (
+                    egui::Color32::from_rgba_unmultiplied(48, 209, 88, 18),
+                    ACCENT_GREEN,
+                )
+            } else {
+                (
+                    egui::Color32::from_rgba_unmultiplied(245, 158, 11, 20),
+                    ACCENT_AMBER,
+                )
+            };
+            egui::Frame::new()
+                .fill(fill)
+                .stroke(egui::Stroke::new(1.0_f32, stroke))
+                .corner_radius(9.0)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        if is_pending {
+                            status_pill(ui, "OS Debounce Disabled", ACCENT_GREEN, ACCENT_GREEN_TEXT);
+                            ui.label(
+                                egui::RichText::new("Saved to /etc/libinput/local-overrides.quirks — unplug & replug mouse (or restart session) to apply.")
+                                    .size(11.5)
+                                    .color(TEXT_PRIMARY),
+                            );
+                        } else {
+                            status_pill(ui, "Linux libinput Debounce Active", ACCENT_AMBER, ACCENT_AMBER_TEXT);
+                            ui.label(
+                                egui::RichText::new("OS software debouncing (12–25 ms) drops rapid/drag clicks (>40 CPS) before apps see them.")
+                                    .size(11.5)
+                                    .color(TEXT_PRIMARY),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if is_pending {
+                                let lbl = if os_busy { "Authorizing…" } else { "Re-enable" };
+                                if secondary_button(ui, lbl, !os_busy).clicked() {
+                                    st.trigger_os_debounce_change(ui.ctx().clone(), false);
+                                }
+                            } else {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Dismiss").size(11.0).color(TEXT_SECONDARY),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    st.os_debounce_dismissed = true;
+                                }
+                                let lbl = if os_busy { "Authorizing…" } else { "Disable OS Debounce" };
+                                if primary_button(ui, lbl, !os_busy).clicked() {
+                                    st.trigger_os_debounce_change(ui.ctx().clone(), true);
+                                }
+                            }
+                        });
+                    });
+                    if let Some(err) = &st.os_debounce_err {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(err).size(11.0).color(ACCENT_RED));
                     }
                 });
-            });
+        }
     });
 
     ui.add_space(14.0);
@@ -525,8 +653,10 @@ pub fn show_click_intent_tab(
             &markers_vec,
             now_s,
             2.5,
-            snap.live.lmb_actuation_mm.max(0.10),
-            snap.live.rmb_actuation_mm.max(0.10),
+            st.draft.effective_actuation_mm(snap.live.lmb_actuation_mm),
+            st.draft.effective_actuation_mm(snap.live.rmb_actuation_mm),
+            snap.cps_live,
+            snap.cps_peak,
         );
         // Only repaint while focused so Wayland/Hyprland hidden workspaces never stall!
         if window_focused {
@@ -657,7 +787,7 @@ pub fn show_click_intent_tab(
                     Vec2::new(w, 135.0),
                     &st.cal_events,
                     st.draft.vel_thresh_mv_s,
-                    st.draft.depth_override_01 as f32 / 100.0,
+                    0.0,
                 );
             }
         });
@@ -674,17 +804,8 @@ pub fn show_click_intent_tab(
                     .as_ref()
                     .map(|c| c.config == st.draft)
                     .unwrap_or(false);
-                if snap.ci_status.is_some() {
-                    if synced && !st.dirty_sync {
-                        status_pill(
-                            ui,
-                            if auto_saved { "Auto-saved on mouse" } else { "Live in RAM" },
-                            ACCENT_GREEN,
-                            ACCENT_GREEN_TEXT,
-                        );
-                    } else {
-                        status_pill(ui, "Syncing…", ACCENT_AMBER, ACCENT_AMBER_TEXT);
-                    }
+                if snap.ci_status.is_some() && (!synced || st.dirty_sync) {
+                    status_pill(ui, "Syncing…", ACCENT_AMBER, ACCENT_AMBER_TEXT);
                 }
             });
             ui.add_space(6.0);
@@ -700,6 +821,51 @@ pub fn show_click_intent_tab(
                     .size(11.0)
                     .color(TEXT_TERTIARY),
             );
+            ui.add_space(8.0);
+
+            let mut use_custom_act = st.draft.act_override_01 > 0;
+            if mini_toggle(ui, &mut use_custom_act, "Custom Actuation Point (SUPERSNIPE)") {
+                st.draft.act_override_01 = if use_custom_act {
+                    ClickIntentConfig::SUPERSNIPE_ACT_01
+                } else {
+                    0
+                };
+                changed = true;
+                push_now = true;
+            }
+            if st.draft.act_override_01 > 0 {
+                let mut act_mm = (st.draft.act_override_01 as f32 / 100.0).clamp(0.01, 0.10);
+                let r_act = ui.add(
+                    egui::Slider::new(&mut act_mm, 0.01..=0.10)
+                        .step_by(0.01)
+                        .fixed_decimals(2)
+                        .text("Actuation Point (mm)"),
+                );
+                if r_act.changed() {
+                    st.draft.act_override_01 = (act_mm * 100.0).round().clamp(1.0, 10.0) as u8;
+                    changed = true;
+                }
+                if r_act.drag_stopped() || r_act.lost_focus() {
+                    push_now = true;
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Overrides firmware trigger depth ({:.0}% of Setting 1) — Keychron Launcher settings stay untouched.",
+                        (st.draft.act_override_01 as f32 / 10.0) * 100.0,
+                    ))
+                    .size(11.0)
+                    .color(TEXT_TERTIARY),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Using Keychron Launcher actuation ({:.2} mm). Enable to dial 0.01–0.10 mm (default 0.02 mm = 20% of Setting 1).",
+                        snap.live.lmb_actuation_mm.max(0.10),
+                    ))
+                    .size(11.0)
+                    .color(TEXT_TERTIARY),
+                );
+            }
             ui.add_space(8.0);
 
             let mut vmin = st.draft.vel_thresh_mv_s;
@@ -719,19 +885,126 @@ pub fn show_click_intent_tab(
             ui.add_space(8.0);
 
             let mut win_ms = st.draft.window_us as f32 / 1000.0;
-            let r2 = ui.add(egui::Slider::new(&mut win_ms, 1.0..=15.0).text("Speed Window (ms)"));
-            if r2.changed() {
-                st.draft.window_us = (win_ms * 1000.0).round() as u16;
-                changed = true;
-            }
-            if r2.drag_stopped() || r2.lost_focus() {
-                push_now = true;
-            }
-            ui.label(
-                egui::RichText::new("How far back the mouse looks to calculate press speed when you cross 0.10 mm. 8 ms filters sensor noise cleanly.")
+            let eff_act_mm = if st.draft.act_override_01 > 0 {
+                st.draft.act_override_01 as f32 / 100.0
+            } else {
+                snap.live.lmb_actuation_mm.max(0.10)
+            };
+            let auto_ms = auto_speed_window_ms(eff_act_mm, st.draft.vel_thresh_mv_s);
+
+            ui.horizontal(|ui| {
+                if mini_toggle(ui, &mut st.auto_speed_window, "Auto Speed Window") {
+                    if st.auto_speed_window {
+                        st.draft.window_us = (auto_ms * 1000.0).round() as u16;
+                        changed = true;
+                        push_now = true;
+                    }
+                }
+                if st.auto_speed_window {
+                    status_pill(
+                        ui,
+                        &format!("{auto_ms:.1} ms"),
+                        ACCENT_BLUE,
+                        ACCENT_BLUE_TEXT,
+                    );
+                }
+            });
+
+            if st.auto_speed_window {
+                let target_us = (auto_ms * 1000.0).round() as u16;
+                if st.draft.window_us != target_us {
+                    st.draft.window_us = target_us;
+                    changed = true;
+                }
+                let imp_mv = (st.draft.vel_thresh_mv_s.max(0) as f32) * (auto_ms / 1000.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Automatically scales window for {:.2} mm (~{imp_mv:.0} mV impulse gate to block noise & finger tremors).",
+                        eff_act_mm
+                    ))
                     .size(11.0)
                     .color(TEXT_TERTIARY),
-            );
+                );
+            } else {
+                let r2 = ui.add(
+                    egui::Slider::new(&mut win_ms, 2.0..=24.0)
+                        .step_by(0.5)
+                        .fixed_decimals(1)
+                        .text("Speed Window (ms)"),
+                );
+                if r2.changed() {
+                    st.draft.window_us = (win_ms * 1000.0).round() as u16;
+                    changed = true;
+                }
+                if r2.drag_stopped() || r2.lost_focus() {
+                    push_now = true;
+                }
+                ui.label(
+                    egui::RichText::new("Longer windows require a bigger plunge (fewer ghost clicks); shorter windows are looser.")
+                        .size(11.0)
+                        .color(TEXT_TERTIARY),
+                );
+            }
+
+            // Live noise & tremor health check
+            let health = check_window_health(eff_act_mm, st.draft.vel_thresh_mv_s, st.draft.window_us);
+            if !st.auto_speed_window && (health.ghost_risk || health.very_long) {
+                ui.add_space(8.0);
+                let (tint, stroke_col, pill_txt, pill_tc) = if health.ghost_risk {
+                    (
+                        egui::Color32::from_rgba_unmultiplied(245, 158, 11, 22),
+                        ACCENT_AMBER,
+                        "Ghost-Click Risk",
+                        ACCENT_AMBER_TEXT,
+                    )
+                } else {
+                    (
+                        egui::Color32::from_rgba_unmultiplied(10, 132, 255, 20),
+                        ACCENT_BLUE,
+                        "Long Window",
+                        ACCENT_BLUE_TEXT,
+                    )
+                };
+                egui::Frame::new()
+                    .fill(tint)
+                    .stroke(egui::Stroke::new(1.0_f32, stroke_col))
+                    .corner_radius(9.0)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            status_pill(ui, pill_txt, stroke_col, pill_tc);
+                            if health.ghost_risk {
+                                let fix_lbl = format!("Use Auto ({:.1} ms)", health.auto_window_ms);
+                                if secondary_button(ui, &fix_lbl, true).clicked() {
+                                    st.auto_speed_window = true;
+                                    st.draft.window_us = (health.auto_window_ms * 1000.0).round() as u16;
+                                    changed = true;
+                                    push_now = true;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let msg = if health.ghost_risk {
+                            format!(
+                                "A {:.1} ms window at {} mV/s only requires a {:.1} mV raw drop — close to raw ADC noise (~12–16 mV p-p) and resting tremors at {:.2} mm (recommended ≥ {:.0} mV / {:.1} ms).",
+                                st.draft.window_us as f32 / 1000.0,
+                                st.draft.vel_thresh_mv_s,
+                                health.req_impulse_mv,
+                                eff_act_mm,
+                                health.min_safe_impulse_mv,
+                                health.auto_window_ms,
+                            )
+                        } else {
+                            format!(
+                                "{:.1} ms requires a {:.0} mV plunge to fire on Hall — fast clicks will still trigger early, while softer presses will fall back to Optical.",
+                                st.draft.window_us as f32 / 1000.0,
+                                health.req_impulse_mv,
+                            )
+                        };
+                        ui.label(egui::RichText::new(msg).size(11.0).color(TEXT_PRIMARY));
+                    });
+            }
 
             if changed {
                 st.preset = CiPresetChoice::Custom;
@@ -750,6 +1023,43 @@ pub fn show_click_intent_tab(
                 st.dirty_sync = false;
                 st.last_auto_sync = Some(Instant::now());
                 worker.send(HidCmd::SetClickIntent(st.draft));
+            }
+
+            // Linux libinput OS debounce control (always reachable in Custom Tuning to disable/restore)
+            if st.os_debounce != LibinputDebounceState::NotApplicable {
+                ui.add_space(10.0);
+                let os_busy = st.os_debounce_rx.is_some();
+                let is_disabled = matches!(
+                    st.os_debounce,
+                    LibinputDebounceState::Disabled | LibinputDebounceState::DisabledPendingReplug
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Linux libinput Debounce")
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    if is_disabled {
+                        status_pill(ui, "Off (Quirk Installed)", ACCENT_GREEN, ACCENT_GREEN_TEXT);
+                    } else {
+                        status_pill(ui, "Active (12–25 ms)", ACCENT_AMBER, ACCENT_AMBER_TEXT);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let lbl = if os_busy {
+                            "Authorizing…"
+                        } else if is_disabled {
+                            "Restore"
+                        } else {
+                            "Disable"
+                        };
+                        if secondary_button(ui, lbl, !os_busy).clicked() {
+                            st.trigger_os_debounce_change(ui.ctx().clone(), !is_disabled);
+                        }
+                    });
+                });
+                if let Some(err) = &st.os_debounce_err {
+                    ui.label(egui::RichText::new(err).size(11.0).color(ACCENT_RED));
+                }
             }
         });
     });
@@ -788,9 +1098,6 @@ pub fn show_click_intent_tab(
                     ACCENT_RED,
                 );
             }
-            if pointer_in_log && st.frozen_log_ids.is_some() {
-                status_pill(ui, "Locked while hovering", ACCENT_BLUE, ACCENT_BLUE_TEXT);
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let is_flagged_tab = st.log_filter == LogFilter::Flagged;
                 let clear_lbl = if is_flagged_tab { "Clear Flagged" } else { "Clear" };
@@ -807,11 +1114,6 @@ pub fn show_click_intent_tab(
                         HidCmd::ClearBlockLog
                     });
                 }
-                ui.label(
-                    egui::RichText::new("Blocks & flags saved to hall_strike_blocks.log")
-                        .size(11.0)
-                        .color(TEXT_TERTIARY),
-                );
             });
         });
         ui.add_space(8.0);
@@ -902,11 +1204,20 @@ pub fn show_click_intent_tab(
                                     } else {
                                         status_pill(ui, "BLOCKED", ACCENT_AMBER, ACCENT_AMBER_TEXT);
                                     }
+                                    let vel_txt = match entry.vel_mv_s {
+                                        Some(v) => format!("{v:+6} mV/s"),
+                                        None if entry.passed => format!(">={:4} mV/s", entry.v_min),
+                                        None => format!(" <{:4} mV/s", entry.v_min),
+                                    };
                                     ui.label(
-                                        egui::RichText::new(format!("{:+6} mV/s", entry.vel_mv_s))
+                                        egui::RichText::new(vel_txt)
                                             .monospace()
                                             .size(11.5)
-                                            .color(TEXT_PRIMARY),
+                                            .color(if entry.vel_mv_s.is_some() {
+                                                TEXT_PRIMARY
+                                            } else {
+                                                TEXT_SECONDARY
+                                            }),
                                     );
                                     ui.label(
                                         egui::RichText::new(&entry.reason)

@@ -6,10 +6,12 @@ use crate::hid::{
     ClickIntentConfig, DeviceMode, HidCmd, HidSnapshot, HidWorker, PatchOptions, PureVectorConfig,
     build_patched_firmware, sha256_hex,
 };
+use crate::math::click_intent::auto_speed_window_ms;
 use crate::ui::theme::{
-    ACCENT_AMBER, ACCENT_AMBER_TEXT, ACCENT_BLUE_TEXT, ACCENT_GREEN, ACCENT_GREEN_TEXT,
-    ACCENT_RED, BORDER_HAIRLINE, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, alpen_font, card,
-    draw_mouse_hero, primary_button, secondary_button, status_pill, toggle_switch,
+    ACCENT_AMBER, ACCENT_AMBER_TEXT, ACCENT_BLUE, ACCENT_BLUE_TEXT, ACCENT_GREEN,
+    ACCENT_GREEN_TEXT, ACCENT_RED, BORDER_HAIRLINE, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY,
+    alpen_font, card, draw_mouse_hero, primary_button, secondary_button, status_pill,
+    toggle_switch, toggle_switch_enabled,
 };
 use egui::Vec2;
 use std::path::PathBuf;
@@ -36,7 +38,7 @@ impl Default for DashboardState {
             stock_bin: None,
             stock_path: None,
             stock_sha256: None,
-            version_patch: 17,
+            version_patch: 18,
             local_notice: None,
             dialog_rx: None,
         };
@@ -80,7 +82,7 @@ pub fn show_dashboard(
                         st.stock_sha256 = Some(sha256_hex(&bytes));
                         st.stock_path = Some(path);
                         st.stock_bin = Some(bytes);
-                        st.local_notice = Some("Stock base firmware loaded & remembered.".into());
+                        st.local_notice = Some("Stock firmware loaded.".into());
                     }
                     Err(e) => st.local_notice = Some(format!("Read error: {e}")),
                 },
@@ -160,11 +162,13 @@ pub fn show_dashboard(
                     .as_ref()
                     .map(|p| p.config.gain_q15)
                     .unwrap_or(pv_draft.gain_q15);
+                let eff_lmb = ci_draft.effective_actuation_mm(live.lmb_actuation_mm);
+                let eff_rmb = ci_draft.effective_actuation_mm(live.rmb_actuation_mm);
                 draw_mouse_hero(
                     ui,
-                    Vec2::new(340.0, 190.0),
-                    live.lmb_actuation_mm.max(0.10),
-                    live.rmb_actuation_mm.max(0.10),
+                    Vec2::new(340.0, 210.0),
+                    eff_lmb,
+                    eff_rmb,
                     ci_on,
                     pv_on,
                     &pv_gains,
@@ -206,6 +210,84 @@ pub fn show_dashboard(
                 };
                 ui.label(egui::RichText::new(ci_sub).size(11.0).color(TEXT_TERTIARY));
 
+                // Subpoint under Hall Strike: SUPERSNIPE (greyed out when Hall Strike is off)
+                ui.add_space(10.0);
+                let ci_enabled = ci_draft.enabled != 0;
+                let mut snipe_on = ci_draft.is_supersnipe();
+                let snipe_supported = snap
+                    .ci_status
+                    .as_ref()
+                    .map(|c| c.layout_ver >= 18)
+                    .unwrap_or(true);
+                let disabled_text = egui::Color32::from_rgb(76, 82, 96);
+                let accent_bar_col = if ci_enabled && snipe_on {
+                    ACCENT_BLUE
+                } else if ci_enabled {
+                    BORDER_HAIRLINE
+                } else {
+                    egui::Color32::from_rgb(26, 29, 37)
+                };
+
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(2.5, 42.0), egui::Sense::hover());
+                    ui.painter().rect_filled(bar_rect, 2.0, accent_bar_col);
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("SUPERSNIPE")
+                                    .font(alpen_font(13.5))
+                                    .color(if !ci_enabled {
+                                        disabled_text
+                                    } else if snipe_on {
+                                        ACCENT_BLUE_TEXT
+                                    } else {
+                                        TEXT_PRIMARY
+                                    }),
+                            );
+                            if ci_enabled && !snipe_supported {
+                                status_pill(ui, "FW v1.0.18+", ACCENT_AMBER, ACCENT_AMBER_TEXT);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let resp = toggle_switch_enabled(ui, &mut snipe_on, ci_enabled);
+                                if ci_enabled && resp.changed() {
+                                    if snipe_on {
+                                        ci_draft.act_override_01 = ClickIntentConfig::SUPERSNIPE_ACT_01;
+                                        let win_ms = auto_speed_window_ms(
+                                            ci_draft.act_override_01 as f32 / 100.0,
+                                            ci_draft.vel_thresh_mv_s,
+                                        );
+                                        ci_draft.window_us = (win_ms * 1000.0).round() as u16;
+                                    } else {
+                                        ci_draft.act_override_01 = 0;
+                                        let win_ms = auto_speed_window_ms(0.10, ci_draft.vel_thresh_mv_s);
+                                        ci_draft.window_us = (win_ms * 1000.0).round() as u16;
+                                    }
+                                    worker.send(HidCmd::SetClickIntent(*ci_draft));
+                                }
+                            });
+                        });
+                        let snipe_desc = if !ci_enabled {
+                            "Ultra-sensitive 0.02 mm trigger (enable Hall Strike first).".to_string()
+                        } else if snipe_on {
+                            format!(
+                                "Active at {:.2} mm ({:.0}% of Setting 1)  ·  {:.1} ms speed window.",
+                                ci_draft.act_override_01 as f32 / 100.0,
+                                (ci_draft.act_override_01 as f32 / 10.0) * 100.0,
+                                ci_draft.window_us as f32 / 1000.0,
+                            )
+                        } else {
+                            "Ultra-sensitive 0.02 mm trigger (20% of Setting 1) — Keychron Launcher untouched.".to_string()
+                        };
+                        ui.label(
+                            egui::RichText::new(snipe_desc)
+                                .size(11.0)
+                                .color(if ci_enabled { TEXT_SECONDARY } else { disabled_text }),
+                        );
+                    });
+                });
+
                 ui.add_space(12.0);
                 let (sep_rect, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
@@ -233,7 +315,7 @@ pub fn show_dashboard(
                 });
                 ui.add_space(2.0);
                 ui.label(
-                    egui::RichText::new("16-knot hardware sensitivity curve tuned to your hand for locked-in one-motion flicks.")
+                    egui::RichText::new("Personalized 16-direction hardware sensitivity curve.")
                         .size(11.5)
                         .color(TEXT_SECONDARY),
                 );
@@ -253,12 +335,7 @@ pub fn show_dashboard(
     ui.add_space(16.0);
 
     // Firmware Card
-    let auto_saved = snap
-        .ci_status
-        .as_ref()
-        .map(|c| c.layout_ver >= 17)
-        .unwrap_or(false);
-    // Auto-select next safe MCUboot version (1.0.17+0 or current_patch + 1) — no confusing manual version spinner!
+    // Auto-select next safe MCUboot version (1.0.18+0 or current_patch + 1) — no confusing manual version spinner!
     let next_patch: u16 = snap
         .live
         .fw_version
@@ -272,16 +349,13 @@ pub fn show_dashboard(
                 None
             }
         })
-        .map(|cur| if cur >= 17 && cur < 99 { cur + 1 } else { 17 })
-        .unwrap_or(17);
+        .map(|cur| if cur >= 18 && cur < 99 { cur + 1 } else { 18 })
+        .unwrap_or(18);
     st.version_patch = next_patch;
 
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Firmware").size(15.5).strong().color(TEXT_PRIMARY));
-            if auto_saved {
-                status_pill(ui, "Settings auto-save on mouse", ACCENT_GREEN, ACCENT_GREEN_TEXT);
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(sha) = &st.stock_sha256 {
                     if sha == STOCK_V1011_SHA256 {
@@ -296,7 +370,7 @@ pub fn show_dashboard(
         });
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new("Install custom firmware once over USB. Keychron Launcher keeps working, and Hall Strike & Polar Aim settings save directly on the mouse.")
+            egui::RichText::new("Install custom firmware over USB. Keychron Launcher continues to work normally.")
                 .size(12.0)
                 .color(TEXT_SECONDARY),
         );
@@ -306,7 +380,7 @@ pub fn show_dashboard(
         let dialog_open = st.dialog_rx.is_some();
         ui.horizontal_wrapped(|ui| {
             if secondary_button(ui, "Load Stock .bin…", !snap.busy && !dialog_open)
-                .on_hover_text("Select your Keychron G6 HE 8K stock v1.0.11+0 .bin (remembered automatically across restarts).")
+                .on_hover_text("Select your Keychron G6 HE 8K stock v1.0.11+0 .bin.")
                 .clicked()
             {
                 let (tx, rx) = mpsc::channel();
@@ -324,7 +398,7 @@ pub fn show_dashboard(
             let can_dump =
                 !snap.busy && !dialog_open && mode == DeviceMode::AppWired && snap.ci_status.is_some();
             if secondary_button(ui, "Backup Stock From Mouse…", can_dump)
-                .on_hover_text("Dumps the untouched factory v1.0.11+0 slot from your mouse's RRAM (~2 s) and remembers its path.")
+                .on_hover_text("Back up the factory v1.0.11+0 firmware from your mouse.")
                 .clicked()
             {
                 let (tx, rx) = mpsc::channel();
@@ -358,7 +432,7 @@ pub fn show_dashboard(
                     ui.horizontal_wrapped(|ui| {
                         status_pill(ui, "USB Cable Required for Flashing", ACCENT_AMBER, ACCENT_AMBER_TEXT);
                         ui.label(
-                            egui::RichText::new("Settings auto-save over wireless, but installing or restoring firmware requires a direct USB cable.")
+                            egui::RichText::new("Plug in via USB cable to install or restore firmware.")
                                 .size(12.0)
                                 .color(TEXT_PRIMARY),
                         );
@@ -459,14 +533,14 @@ pub fn show_dashboard(
                 .unwrap_or("stock.bin");
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new(format!("Base image (remembered) · {display_name}"))
+                egui::RichText::new(format!("Base image · {display_name}"))
                     .size(11.0)
                     .color(TEXT_TERTIARY),
             );
         }
         ui.add_space(8.0);
         ui.label(
-            egui::RichText::new("Unofficial community tool, not affiliated with Keychron. Patcher verifies stock v1.0.11+0 bytes before flashing and safely refuses unsupported newer Keychron releases. Installing custom firmware likely voids your warranty and carries a risk of bricking; use at your own risk.")
+            egui::RichText::new("Unofficial community tool, not affiliated with Keychron. Installing custom firmware may void your warranty; use at your own risk.")
                 .size(10.8)
                 .color(TEXT_TERTIARY),
         );

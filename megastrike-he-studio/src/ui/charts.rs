@@ -658,6 +658,8 @@ pub fn draw_hall_scope(
     window_s: f64,
     l_act_mm: f32,
     r_act_mm: f32,
+    cps_live: [u32; 2],
+    cps_peak: [u32; 2],
 ) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter_at(rect);
@@ -784,9 +786,31 @@ pub fn draw_hall_scope(
     draw_trace(r_travel, COL_VIOLET);
     draw_trace(l_travel, COL_ACCENT);
 
-    // Compact top-right trigger legend
-    let lx = rect.right() - pad_r - 4.0;
+    // Compact top-left hardware CPS readout + top-right trigger legend
     let ly = rect.top() + 8.0;
+    let total_cps = cps_live[0] + cps_live[1];
+    let peak_max = cps_peak[0].max(cps_peak[1]);
+    let cps_txt = if peak_max > 0 {
+        format!("CPS  L {:2} · R {:2}  (Peak {peak_max})", cps_live[0], cps_live[1])
+    } else {
+        format!("CPS  L {:2} · R {:2}", cps_live[0], cps_live[1])
+    };
+    let cps_col = if total_cps >= 20 {
+        COL_GREEN
+    } else if total_cps > 0 {
+        COL_TEXT
+    } else {
+        COL_MUTED
+    };
+    p.text(
+        Pos2::new(rect.left() + pad_l + 4.0, ly),
+        Align2::LEFT_CENTER,
+        cps_txt,
+        FontId::monospace(9.5),
+        cps_col,
+    );
+
+    let lx = rect.right() - pad_r - 4.0;
     p.text(
         Pos2::new(lx, ly),
         Align2::RIGHT_CENTER,

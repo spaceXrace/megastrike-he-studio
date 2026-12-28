@@ -73,7 +73,9 @@ pub struct HallSample {
 pub struct ClickIntentConfig {
     pub enabled: u8,
     pub use_raw_mv: u8,
-    pub depth_override_01: u8,
+    /// Custom firmware actuation point in 0.01 mm (`0` = Keychron Launcher setting; e.g. `2` = 0.02 mm SUPERSNIPE).
+    #[serde(alias = "depth_override_01")]
+    pub act_override_01: u8,
     pub rt_gate_repress: u8,
     pub window_us: u16,
     pub grace_us: u16,
@@ -95,11 +97,16 @@ impl Default for ClickIntentConfig {
 }
 
 impl ClickIntentConfig {
+    /// SUPERSNIPE Recommended actuation: 20% of Keychron Setting 1 (0.10 mm) = 0.02 mm.
+    pub const SUPERSNIPE_ACT_01: u8 = 2;
+    /// SUPERSNIPE Recommended speed window: 14.0 ms (~28 mV raw impulse gate at 2000 mV/s to block tremor/noise).
+    pub const SUPERSNIPE_WINDOW_US: u16 = 14000;
+
     pub fn preset_recommended() -> Self {
         Self {
             enabled: 1,
             use_raw_mv: 1,
-            depth_override_01: 0,
+            act_override_01: 0,
             rt_gate_repress: 1,   // bit 0 = optical_fallback ON
             window_us: 8000,      // 8 ms speed window
             grace_us: 0,
@@ -112,11 +119,33 @@ impl ClickIntentConfig {
         }
     }
 
+    pub fn preset_recommended_supersnipe() -> Self {
+        Self {
+            act_override_01: Self::SUPERSNIPE_ACT_01,
+            window_us: Self::SUPERSNIPE_WINDOW_US,
+            ..Self::preset_recommended()
+        }
+    }
+
+    /// True when SUPERSNIPE (sub-0.10 mm ultra-sensitive actuation override) is enabled.
+    pub fn is_supersnipe(self) -> bool {
+        self.act_override_01 > 0 && self.act_override_01 < 10
+    }
+
+    /// Active effective actuation depth in mm (reflecting SUPERSNIPE / custom override when Hall Strike is ON).
+    pub fn effective_actuation_mm(self, stock_mm: f32) -> f32 {
+        if self.enabled != 0 && self.act_override_01 > 0 {
+            self.act_override_01 as f32 / 100.0
+        } else {
+            stock_mm.max(0.10)
+        }
+    }
+
     pub fn preset_speed_only_hair_trigger() -> Self {
         Self {
             enabled: 1,
             use_raw_mv: 1,
-            depth_override_01: 0,
+            act_override_01: 0,
             rt_gate_repress: 1,
             window_us: 8000,
             grace_us: 0,
@@ -133,7 +162,7 @@ impl ClickIntentConfig {
         Self {
             enabled: 1,
             use_raw_mv: 1,
-            depth_override_01: 0,
+            act_override_01: 0,
             rt_gate_repress: 1,
             window_us: 8000,
             grace_us: 0,
@@ -150,7 +179,7 @@ impl ClickIntentConfig {
         Self {
             enabled: 1,
             use_raw_mv: 1,
-            depth_override_01: 0,
+            act_override_01: 0,
             rt_gate_repress: 1,
             window_us: 6000,
             grace_us: 0,
@@ -167,7 +196,7 @@ impl ClickIntentConfig {
         let mut b = [0u8; 24];
         b[0] = self.enabled;
         b[1] = self.use_raw_mv;
-        b[2] = self.depth_override_01;
+        b[2] = self.act_override_01;
         b[3] = self.rt_gate_repress;
         b[4..6].copy_from_slice(&self.window_us.to_le_bytes());
         b[6..8].copy_from_slice(&self.grace_us.to_le_bytes());
@@ -187,7 +216,7 @@ impl ClickIntentConfig {
         Some(Self {
             enabled: b[0],
             use_raw_mv: b[1],
-            depth_override_01: b[2],
+            act_override_01: b[2],
             rt_gate_repress: b[3],
             window_us: u16::from_le_bytes([b[4], b[5]]),
             grace_us: u16::from_le_bytes([b[6], b[7]]),
@@ -697,7 +726,7 @@ impl G6HeDevice {
             if off % 4096 < 56 || off == total_len {
                 on_progress(
                     off as f32 / total_len as f32,
-                    &format!("Dumping RRAM 0x{base_addr:06x}: {off}/{total_len} B"),
+                    &format!("Backing up firmware: {}/{} KB", off / 1024, total_len / 1024),
                 );
             }
         }

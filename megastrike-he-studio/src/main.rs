@@ -3,7 +3,7 @@ mod hid;
 mod math;
 mod ui;
 
-use crate::hid::{DeviceMode, G6HeDevice, HidWorker};
+use crate::hid::{DeviceMode, G6HeDevice, HidCmd, HidWorker};
 use crate::ui::aim_trainer_tab::{AimTrainerState, TrainerMode, show_aim_trainer_tab};
 use crate::ui::click_intent_tab::{ClickIntentTabState, show_click_intent_tab};
 use crate::ui::dashboard::{DashboardState, show_dashboard};
@@ -31,6 +31,7 @@ struct MegaStrikeApp {
     aim_trainer: AimTrainerState,
     last_synced_gen: u64,
     drafts_seeded: bool,
+    last_fast_poll: bool,
     last_cursor: Option<egui::Pos2>,
     wake_trail: VecDeque<(egui::Pos2, egui::Vec2, Instant)>,
     click_pulse: Option<(egui::Pos2, Instant)>,
@@ -50,6 +51,7 @@ impl Default for MegaStrikeApp {
             aim_trainer: AimTrainerState::default(),
             last_synced_gen: 0,
             drafts_seeded: false,
+            last_fast_poll: false,
             last_cursor: None,
             wake_trail: VecDeque::with_capacity(24),
             click_pulse: None,
@@ -95,6 +97,11 @@ impl eframe::App for MegaStrikeApp {
         if self.tab != ActiveTab::ClickIntent || !focused {
             self.click_intent.stop_scope();
         }
+        let want_fast_poll = focused && self.tab == ActiveTab::ClickIntent;
+        if want_fast_poll != self.last_fast_poll {
+            self.last_fast_poll = want_fast_poll;
+            self.worker.send(HidCmd::SetFastPoll(want_fast_poll));
+        }
 
         let playing_3d =
             self.tab == ActiveTab::PureVector && self.aim_trainer.mode == TrainerMode::Playing;
@@ -118,12 +125,12 @@ impl eframe::App for MegaStrikeApp {
                     );
                     ui.label(
                         egui::RichText::new("MEGASTRIKE")
-                            .font(alpen_font(20.5))
+                            .font(alpen_font(17.5))
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
                         egui::RichText::new("HE STUDIO")
-                            .font(alpen_font(12.5))
+                            .font(alpen_font(11.5))
                             .color(TEXT_SECONDARY),
                     );
                     ui.add_space(3.0);
@@ -319,14 +326,20 @@ impl eframe::App for MegaStrikeApp {
                     show_aim_trainer_tab(ui, &mut self.aim_trainer, &snap, &self.worker, focused);
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                        ActiveTab::Overview => show_dashboard(
-                            ui,
-                            &mut self.dashboard,
-                            &snap,
-                            &self.worker,
-                            &mut self.click_intent.draft,
-                            &mut self.aim_trainer.draft_pv,
-                        ),
+                        ActiveTab::Overview => {
+                            let prev_ci = self.click_intent.draft;
+                            show_dashboard(
+                                ui,
+                                &mut self.dashboard,
+                                &snap,
+                                &self.worker,
+                                &mut self.click_intent.draft,
+                                &mut self.aim_trainer.draft_pv,
+                            );
+                            if self.click_intent.draft != prev_ci {
+                                self.click_intent.sync_preset_from_draft();
+                            }
+                        }
                         ActiveTab::ClickIntent => show_click_intent_tab(
                             ui,
                             &mut self.click_intent,

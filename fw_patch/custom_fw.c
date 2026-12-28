@@ -39,6 +39,7 @@
 #define FW_HALL_LAST_PROC_MV ((volatile uint16_t *)0x20059790u) /* u16[2] */
 #define FW_HALL_PRESSED      ((volatile uint8_t  *)0x20063273u) /* u8[2]  */
 #define FW_HALL_FLAG_6D      ((volatile uint8_t  *)0x2006326du) /* u8[2], cmd 0x65 byte 9 */
+#define FW_HALL_FAST_SCAN    ((volatile uint8_t  *)0x2006326au) /* u8: 1 = 256 us fast scan */
 #define FW_HALL_CFG_BASE     ((volatile uint8_t  *)0x20059794u) /* 2 * 0x1a B; +0x04 = rest_mv */
 #define FW_OPTICAL_BTN_BITS  ((volatile uint8_t  *)0x20061c33u) /* bit0=LMB opt, bit1=RMB opt */
 
@@ -84,7 +85,7 @@ const baked_defaults_t g_defaults = {
         /* Recommended Hall Strike defaults: 2000 mV/s velocity gate + Optical Fallback & Instant Release */
         .enabled           = 1u,
         .use_raw_mv        = 1u,
-        .depth_override_01 = 0u,
+        .act_override_01   = 0u,     /* 0 = use Keychron Launcher setting; 2 = 0.02 mm SUPERSNIPE */
         .optical_fallback  = 1u,
         .window_us         = 8000u,  /* 8 ms pre-actuation speed window */
         .grace_us          = 0u,
@@ -147,7 +148,7 @@ static __attribute__((noinline)) custom_ram_t *ensure_init(void) {
         zero_bytes(ram, sizeof(*ram));
         const persist_record_t *saved = (const persist_record_t *)CUSTOM_PERSIST_ADDR;
         if (saved->magic == CUSTOM_PERSIST_MAGIC
-            && saved->ver == CUSTOM_LAYOUT_VER
+            && (saved->ver == CUSTOM_LAYOUT_VER || saved->ver == 17u)
             && saved->checksum == persist_checksum(saved)) {
             copy_bytes(&ram->ci_cfg, &saved->ci_cfg, sizeof(ci_config_t) + sizeof(pv_config_t));
         } else {
@@ -182,9 +183,11 @@ uint32_t c_hook_hall_sample(uint32_t ch, uint32_t raw_mv, uint32_t flt_mv) {
 
     uint8_t st = cs->state;
     uint8_t opt = ((*FW_OPTICAL_BTN_BITS) >> ch) & 1u;
-    if (st == CI_STATE_GRACE || st == CI_STATE_SHOCK_WAIT
+    uint8_t ov = ram->ci_cfg.act_override_01;
+    if (st == CI_STATE_GRACE
+        || (ram->ci_cfg.enabled && ov != 0u && ov < 10u)
         || (ram->ci_cfg.optical_fallback && (opt != FW_HALL_PRESSED[ch] || cs->opt_latched))) {
-        /* Force bypass of stock <=6 mV skip while verifying grace/shock or optical edge/holdoff */
+        /* Force bypass of stock <=6 mV skip for sub-0.10mm SUPERSNIPE, grace, or optical edge/holdoff */
         return (uint32_t)FW_HALL_LAST_PROC_MV[ch];
     }
     return 0xffffu;
@@ -219,12 +222,24 @@ uint32_t hook_hall_press(uint32_t ch, uint32_t travel, uint32_t act) {
     ci_chan_state_t *cs = &ram->ci_ch[ch];
     uint8_t cur_pressed = FW_HALL_PRESSED[ch];
 
-    /* Exact stock actuation & hysteresis rules from 0x2001dd9c..0x2001dde6 */
+    /* Actuation & hysteresis: Keychron Launcher setting untouched; optional firmware override
+     * (`act_override_01` in 0.01 mm, e.g. 2 = 0.02 mm SUPERSNIPE) active only while Hall Strike is ON. */
     uint32_t eff_act = act;
     uint32_t reset_thr = 0u;
     if (eff_act != 0u) {
-        if (eff_act <= 9u) eff_act = 10u;
-        reset_thr = eff_act - ((eff_act > 30u) ? 5u : (eff_act > 15u) ? 3u : 1u);
+        uint8_t ov = ram->ci_cfg.enabled ? ram->ci_cfg.act_override_01 : 0u;
+        if (ov != 0u) {
+            eff_act = ov;
+            if (ov < 10u && travel != 0u) {
+                *FW_HALL_FAST_SCAN = 1u; /* engage 3.9 kHz fast scan on first 0.01 mm movement */
+            }
+        } else if (eff_act <= 9u) {
+            eff_act = 10u;
+        }
+        reset_thr = (eff_act > 30u) ? (eff_act - 5u)
+                  : (eff_act > 15u) ? (eff_act - 3u)
+                  : (eff_act > 1u)  ? (eff_act - 1u)
+                  : 0u;
     }
 
     /* Determine what stock firmware wants (pressed=1 vs released=0) */

@@ -4,7 +4,7 @@
 //! completely off the UI thread so Wayland/Hyprland, Windows, and macOS event loops
 //! stay 100% responsive even across workspace switches.
 
-use crate::hid::patcher::{PatchOptions, build_patched_firmware, sha256_hex};
+use crate::hid::patcher::{PatchOptions, build_patched_firmware};
 use crate::hid::protocol::{
     ClickIntentConfig, ClickIntentStatus, DeviceMode, G6HeDevice, MouseLiveInfo,
     PureVectorConfig, PureVectorStatus, discover_g6he,
@@ -23,7 +23,9 @@ pub struct ClickLogEntry {
     pub timestamp: String,
     pub button: &'static str,
     pub passed: bool,
-    pub vel_mv_s: i32,
+    /// Measured pre-actuation velocity (`None` when a second event on the same channel overwrote
+    /// the firmware's single `last_vel_mv_s` register within the same HID poll).
+    pub vel_mv_s: Option<i32>,
     pub reason: String,
     pub v_min: i32,
     pub shock_vel: i32,
@@ -43,13 +45,18 @@ fn append_log_line(tag: &str, entry: &ClickLogEntry) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let vel_str = match entry.vel_mv_s {
+            Some(v) => format!("{v:+6} mV/s"),
+            None if entry.passed => format!(">={:4} mV/s", entry.v_min),
+            None => format!(" <{:4} mV/s", entry.v_min),
+        };
         let _ = writeln!(
             f,
-            "{} | {} | {} | vel={:+6} mV/s | {} (v_min={}, slam_limit={})",
+            "{} | {} | {} | vel={} | {} (v_min={}, slam_limit={})",
             entry.timestamp,
             tag,
             entry.button,
-            entry.vel_mv_s,
+            vel_str,
             entry.reason,
             entry.v_min,
             entry.shock_vel,
@@ -193,6 +200,10 @@ pub struct HidSnapshot {
     pub live: MouseLiveInfo,
     pub ci_status: Option<ClickIntentStatus>,
     pub pv_status: Option<PureVectorStatus>,
+    /// Live hardware-accurate clicks-per-second over the last 1.0 s `[LMB, RMB]` from `pass_cnt` deltas.
+    pub cps_live: [u32; 2],
+    /// Session peak hardware CPS `[LMB, RMB]` (cleared on Reset Stats).
+    pub cps_peak: [u32; 2],
     pub click_log: VecDeque<ClickLogEntry>,
     pub flagged_log: Vec<ClickLogEntry>,
     pub block_log_path: String,
@@ -210,6 +221,8 @@ pub enum HidCmd {
     /// Temporary RAM-only Polar Aim toggle (used during Baseline / Blind A/B runs without overwriting saved RRAM).
     SetPureVectorTemp(PureVectorConfig),
     SetBlockBuzzer(bool),
+    /// Fast 12 ms telemetry poll while Hall Strike tab is focused; relaxes to 80 ms in background.
+    SetFastPoll(bool),
     TestBuzzer,
     FlagLogEntry(u64),
     ClearBlockLog,
@@ -272,6 +285,7 @@ impl HidWorker {
             do_refresh(&shared);
 
             let mut buzzer_on = false;
+            let mut fast_poll = false;
             let mut buzz_dev: Option<G6HeDevice> = None;
             let mut next_log_id: u64 = 1;
             let mut pending_lead: [Option<(u64, Instant)>; 2] = [None, None];
@@ -291,10 +305,19 @@ impl HidWorker {
                 .lock()
                 .ok()
                 .and_then(|s| s.ci_status.as_ref().map(|c| c.pass_cnt));
+            let mut pass_ring: [VecDeque<Instant>; 2] = [VecDeque::with_capacity(256), VecDeque::with_capacity(256)];
+            let mut cps_peak: [u32; 2] = [0, 0];
 
             loop {
-                // Always watch for click events (25 ms when buzzer ON, 60 ms lightweight logger otherwise)
-                let poll_ms = if buzzer_on { 25 } else { 60 };
+                // Adaptive poll cadence: 12 ms while Hall Strike tab is focused (crisp log ordering &
+                // near-zero multi-event collisions), 20 ms for background Sound Alerts, 80 ms otherwise.
+                let poll_ms = if fast_poll {
+                    12
+                } else if buzzer_on {
+                    20
+                } else {
+                    80
+                };
                 let msg = match rx.recv_timeout(Duration::from_millis(poll_ms)) {
                     Ok(cmd) => Some(cmd),
                     Err(RecvTimeoutError::Timeout) => {
@@ -340,98 +363,155 @@ impl HidWorker {
                             match dev.get_ci_status() {
                                 Ok(ci) => {
                                     let mut new_entries: Vec<ClickLogEntry> = Vec::new();
+                                    let now_inst = Instant::now();
                                     let ts = chrono::Local::now().format("%H:%M:%S%.3f").to_string();
-                                    let mut optical_rescued_this_poll = [false; 2];
-                                    if let Some(prev_pass) = last_passes {
-                                        for ch in 0..2 {
-                                            if ci.pass_cnt[ch] > prev_pass[ch] {
-                                                let vel = ci.last_vel_mv_s[ch];
-                                                let lead = ci.last_lead_us[ch];
-                                                let (reason, is_opt_fallback) = if ci.layout_ver >= 16 {
-                                                    if lead == 0xFFFF {
-                                                        pending_lead[ch] = None;
-                                                        ("Optical Fallback".to_string(), true)
-                                                    } else if lead > 0 {
-                                                        pending_lead[ch] = None;
-                                                        (
-                                                            format!(
-                                                                "Hall Trigger · +{:.1} ms faster than optical",
-                                                                lead as f32 / 1000.0
-                                                            ),
-                                                            false,
-                                                        )
-                                                    } else {
-                                                        pending_lead[ch] = Some((next_log_id, Instant::now()));
-                                                        ("Hall Trigger (silent tap)".to_string(), false)
-                                                    }
-                                                } else {
-                                                    let via_optical = vel < ci.config.vel_thresh_mv_s
-                                                        || (ci.config.shock_vel_mv_s > 0
-                                                            && vel >= ci.config.shock_vel_mv_s);
-                                                    if via_optical {
-                                                        ("Optical Fallback".to_string(), true)
-                                                    } else {
-                                                        ("Hall Trigger".to_string(), false)
-                                                    }
-                                                };
-                                                if is_opt_fallback {
-                                                    optical_rescued_this_poll[ch] = true;
-                                                    if buzzer_on {
-                                                        play_alert_cue(AlertCue::OpticalFallback);
-                                                    }
-                                                }
-                                                let entry = ClickLogEntry {
-                                                    id: next_log_id,
-                                                    timestamp: ts.clone(),
-                                                    button: if ch == 0 { "LMB" } else { "RMB" },
-                                                    passed: true,
-                                                    vel_mv_s: vel,
-                                                    reason,
-                                                    v_min: ci.config.vel_thresh_mv_s,
-                                                    shock_vel: ci.config.shock_vel_mv_s,
-                                                    flagged: false,
-                                                };
-                                                next_log_id += 1;
-                                                new_entries.push(entry);
+                                    for ch in 0..2 {
+                                        let pass_delta = last_passes
+                                            .map(|p| ci.pass_cnt[ch].saturating_sub(p[ch]))
+                                            .unwrap_or(0);
+                                        if pass_delta > 0 {
+                                            for _ in 0..pass_delta.min(200) {
+                                                pass_ring[ch].push_back(now_inst);
                                             }
                                         }
-                                    }
-                                    if let Some(prev_blk) = last_blocks {
-                                        for ch in 0..2 {
-                                            if ci.block_cnt[ch] > prev_blk[ch] {
-                                                // If Optical Fallback already fired in the exact same 25 ms poll,
-                                                // its rising chime covers the event without overlapping a buzz.
-                                                if buzzer_on && !optical_rescued_this_poll[ch] {
-                                                    play_alert_cue(if ch == 1 {
-                                                        AlertCue::BlockedRmb
-                                                    } else {
-                                                        AlertCue::BlockedLmb
-                                                    });
-                                                }
-                                                let vel = ci.last_vel_mv_s[ch];
-                                                let reason = if vel < ci.config.vel_thresh_mv_s {
-                                                    "Too Slow (< Min Speed)"
-                                                } else if ci.config.shock_vel_mv_s > 0
-                                                    && vel >= ci.config.shock_vel_mv_s
-                                                {
-                                                    "Too Fast (Slam Spike)"
+                                        while pass_ring[ch]
+                                            .front()
+                                            .map(|t| now_inst.duration_since(*t) > Duration::from_secs(1))
+                                            .unwrap_or(false)
+                                        {
+                                            pass_ring[ch].pop_front();
+                                        }
+                                        let cur_cps = pass_ring[ch].len() as u32;
+                                        if cur_cps > cps_peak[ch] {
+                                            cps_peak[ch] = cur_cps;
+                                        }
+
+                                        let had_pass = pass_delta > 0;
+                                        let had_blk = last_blocks
+                                            .map(|b| ci.block_cnt[ch] > b[ch])
+                                            .unwrap_or(false);
+                                        if !had_pass && !had_blk {
+                                            continue;
+                                        }
+                                        let btn = if ch == 0 { "LMB" } else { "RMB" };
+                                        let vel = ci.last_vel_mv_s[ch];
+                                        let v_min = ci.config.vel_thresh_mv_s;
+                                        let shock_vel = ci.config.shock_vel_mv_s;
+
+                                        let mut pass_info: Option<(String, bool, bool)> = None;
+                                        if had_pass {
+                                            let lead = ci.last_lead_us[ch];
+                                            let (reason, is_opt_fallback, is_silent_pending) = if ci.layout_ver >= 16 {
+                                                if lead == 0xFFFF {
+                                                    pending_lead[ch] = None;
+                                                    ("Optical Fallback".to_string(), true, false)
+                                                } else if lead > 0 {
+                                                    pending_lead[ch] = None;
+                                                    (
+                                                        format!(
+                                                            "Hall Trigger · +{:.1} ms faster than optical",
+                                                            lead as f32 / 1000.0
+                                                        ),
+                                                        false,
+                                                        false,
+                                                    )
                                                 } else {
-                                                    "Suppressed"
-                                                };
-                                                let entry = ClickLogEntry {
-                                                    id: next_log_id,
-                                                    timestamp: ts.clone(),
-                                                    button: if ch == 0 { "LMB" } else { "RMB" },
-                                                    passed: false,
-                                                    vel_mv_s: vel,
-                                                    reason: reason.to_string(),
-                                                    v_min: ci.config.vel_thresh_mv_s,
-                                                    shock_vel: ci.config.shock_vel_mv_s,
-                                                    flagged: false,
-                                                };
+                                                    ("Hall Trigger (silent tap)".to_string(), false, true)
+                                                }
+                                            } else {
+                                                let via_optical = vel < v_min
+                                                    || (shock_vel > 0 && vel >= shock_vel);
+                                                if via_optical {
+                                                    ("Optical Fallback".to_string(), true, false)
+                                                } else {
+                                                    ("Hall Trigger".to_string(), false, false)
+                                                }
+                                            };
+                                            if is_opt_fallback && buzzer_on {
+                                                play_alert_cue(AlertCue::OpticalFallback);
+                                            }
+                                            pass_info = Some((reason, is_opt_fallback, is_silent_pending));
+                                        }
+
+                                        let is_opt_fallback = pass_info.as_ref().map(|p| p.1).unwrap_or(false);
+                                        if had_blk && buzzer_on && !is_opt_fallback {
+                                            play_alert_cue(if ch == 1 {
+                                                AlertCue::BlockedRmb
+                                            } else {
+                                                AlertCue::BlockedLmb
+                                            });
+                                        }
+
+                                        // When both PASSED and BLOCKED happen in one poll, infer which event
+                                        // happened last from the single shared `last_vel_mv_s` register so
+                                        // chronological order is right and an overwritten velocity is never
+                                        // stamped onto the earlier event.
+                                        let pass_was_first = had_pass && had_blk && !is_opt_fallback && vel < v_min;
+                                        let blk_vel_overwritten = had_pass && had_blk && !is_opt_fallback && vel >= v_min
+                                            && !(shock_vel > 0 && vel >= shock_vel);
+                                        let pass_vel_overwritten = pass_was_first;
+
+                                        let make_block = |id: u64| {
+                                            let blk_vel = if blk_vel_overwritten { None } else { Some(vel) };
+                                            let reason = if blk_vel_overwritten || vel < v_min {
+                                                "Too Slow (< Min Speed)"
+                                            } else if shock_vel > 0 && vel >= shock_vel {
+                                                "Too Fast (Slam Spike)"
+                                            } else {
+                                                "Suppressed"
+                                            };
+                                            let e = ClickLogEntry {
+                                                id,
+                                                timestamp: ts.clone(),
+                                                button: btn,
+                                                passed: false,
+                                                vel_mv_s: blk_vel,
+                                                reason: reason.to_string(),
+                                                v_min,
+                                                shock_vel,
+                                                flagged: false,
+                                            };
+                                            append_log_line("BLOCKED", &e);
+                                            e
+                                        };
+                                        let make_pass = |id: u64, (reason, _, is_silent_pending): (String, bool, bool), pending_slot: &mut Option<(u64, Instant)>| {
+                                            if is_silent_pending {
+                                                *pending_slot = Some((id, Instant::now()));
+                                            }
+                                            ClickLogEntry {
+                                                id,
+                                                timestamp: ts.clone(),
+                                                button: btn,
+                                                passed: true,
+                                                vel_mv_s: if pass_vel_overwritten { None } else { Some(vel) },
+                                                reason,
+                                                v_min,
+                                                shock_vel,
+                                                flagged: false,
+                                            }
+                                        };
+
+                                        if pass_was_first {
+                                            if let Some(pi) = pass_info {
+                                                let id = next_log_id;
                                                 next_log_id += 1;
-                                                append_log_line("BLOCKED", &entry);
-                                                new_entries.push(entry);
+                                                new_entries.push(make_pass(id, pi, &mut pending_lead[ch]));
+                                            }
+                                            if had_blk {
+                                                let id = next_log_id;
+                                                next_log_id += 1;
+                                                new_entries.push(make_block(id));
+                                            }
+                                        } else {
+                                            if had_blk {
+                                                let id = next_log_id;
+                                                next_log_id += 1;
+                                                new_entries.push(make_block(id));
+                                            }
+                                            if let Some(pi) = pass_info {
+                                                let id = next_log_id;
+                                                next_log_id += 1;
+                                                new_entries.push(make_pass(id, pi, &mut pending_lead[ch]));
                                             }
                                         }
                                     }
@@ -462,7 +542,10 @@ impl HidWorker {
                                         || !lead_updates.is_empty();
                                     last_blocks = Some(ci.block_cnt);
                                     last_passes = Some(ci.pass_cnt);
+                                    let cps_live = [pass_ring[0].len() as u32, pass_ring[1].len() as u32];
                                     if let Ok(mut s) = shared.lock() {
+                                        s.cps_live = cps_live;
+                                        s.cps_peak = cps_peak;
                                         for e in new_entries {
                                             if s.click_log.len() >= 120 {
                                                 s.click_log.pop_front();
@@ -530,6 +613,10 @@ impl HidWorker {
                         buzzer_on = en;
                     }
 
+                    HidCmd::SetFastPoll(en) => {
+                        fast_poll = en;
+                    }
+
                     HidCmd::TestBuzzer => {
                         play_alert_cue(AlertCue::BlockedLmb);
                         std::thread::spawn(|| {
@@ -584,7 +671,7 @@ impl HidWorker {
                             s.toast = match &res {
                                 Ok(_) => Some((
                                     if cfg.enabled != 0 {
-                                        "Hall Strike updated & auto-saved".into()
+                                        "Hall Strike updated".into()
                                     } else {
                                         "Hall Strike paused".into()
                                     },
@@ -606,7 +693,7 @@ impl HidWorker {
                             s.toast = match &res {
                                 Ok(_) => Some((
                                     if cfg.enabled != 0 {
-                                        "Polar Aim curve active & auto-saved".into()
+                                        "Polar Aim updated".into()
                                     } else {
                                         "Polar Aim switched off".into()
                                     },
@@ -632,6 +719,13 @@ impl HidWorker {
                         do_refresh(&shared);
                         last_blocks = Some([0, 0]);
                         last_passes = Some([0, 0]);
+                        pass_ring[0].clear();
+                        pass_ring[1].clear();
+                        cps_peak = [0, 0];
+                        if let Ok(mut s) = shared.lock() {
+                            s.cps_live = [0, 0];
+                            s.cps_peak = [0, 0];
+                        }
                     }
 
                     HidCmd::BuildAndFlash { stock, opts } => {
@@ -706,24 +800,19 @@ impl HidWorker {
                         if let Ok(mut s) = shared.lock() {
                             s.busy = true;
                             s.progress = 0.0;
-                            s.progress_msg = "Reading RRAM backup slot…".into();
+                            s.progress_msg = "Backing up stock firmware…".into();
                         }
                         let shared_cb = shared.clone();
                         let res = (|| -> Result<String, String> {
                             let dev = G6HeDevice::open()?;
-                            let (bytes, slot_addr) = dev.dump_stock_slot_fast(|f, msg| {
+                            let (bytes, _slot_addr) = dev.dump_stock_slot_fast(|f, msg| {
                                 if let Ok(mut s) = shared_cb.lock() {
                                     s.progress = f;
                                     s.progress_msg = msg.to_string();
                                 }
                             })?;
                             std::fs::write(&save_path, &bytes).map_err(|e| format!("Save failed: {e}"))?;
-                            let sha = sha256_hex(&bytes);
-                            Ok(format!(
-                                "Saved {} B from 0x{slot_addr:06x} ({}…)",
-                                bytes.len(),
-                                &sha[..12]
-                            ))
+                            Ok("Stock firmware backup saved.".into())
                         })();
                         if let Ok(mut s) = shared.lock() {
                             s.busy = false;

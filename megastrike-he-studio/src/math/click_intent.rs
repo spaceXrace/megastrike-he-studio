@@ -22,6 +22,81 @@ pub fn mv_to_travel_mm(mv: f32, rest_mv: f32, left: bool) -> f32 {
     0.70
 }
 
+/// Exact inverse of the stock LUT: nominal Hall voltage drop (mV) from rest to `travel_mm`.
+pub fn travel_mm_to_mv(travel_mm: f32, left: bool) -> f32 {
+    let mm = travel_mm.max(0.0);
+    let lut = if left { &LUT_MV_L } else { &LUT_MV_R };
+    if mm <= LUT_TRV[0] {
+        return 0.0;
+    }
+    for i in 1..6 {
+        if mm <= LUT_TRV[i] {
+            let t = (mm - LUT_TRV[i - 1]) / (LUT_TRV[i] - LUT_TRV[i - 1]);
+            return lut[i - 1] + t * (lut[i] - lut[i - 1]);
+        }
+    }
+    lut[5]
+}
+
+/// Recommended speed window (ms) for a given actuation point and minimum click speed,
+/// calibrated from real Keychron G6 HE 8K Hall traces (`raw_mv` rest noise ~3.25 mV std / ~12-16 mV p-p):
+/// - Shallower actuation (< 0.10 mm) crosses far more frequently on resting tremors and light brushes,
+///   so it needs a *larger* raw-voltage impulse gate (`req_impulse_mv = v_min * window`) to stay ghost-free.
+/// - Fast clicks still easily clear 2000+ mV/s because unfiltered `raw_mv` leads `flt_mv` and overshoots
+///   well past the static actuation voltage during a snap.
+///
+/// Examples at `vel_thresh = 2000 mV/s`:
+/// - `0.10 mm` -> `16.0 mV` impulse gate -> `8.0 ms`
+/// - `0.05 mm` -> `23.8 mV` impulse gate -> `12.0 ms`
+/// - `0.02 mm` (SUPERSNIPE) -> `28.4 mV` impulse gate -> `14.0 ms`
+/// - `0.01 mm` -> `30.0 mV` impulse gate -> `15.0 ms`
+pub fn auto_speed_window_ms(act_mm: f32, vel_thresh_mv_s: i32) -> f32 {
+    let depth_frac = ((0.10 - act_mm.clamp(0.01, 0.10)) / 0.09).clamp(0.0, 1.0);
+    let req_impulse_mv = 16.0 + depth_frac * 14.0;
+    let v_eff = (vel_thresh_mv_s.max(500)) as f32;
+    let raw_ms = (req_impulse_mv / v_eff) * 1000.0;
+    ((raw_ms * 2.0).round() / 2.0).clamp(6.0, 22.0)
+}
+
+/// Real-world ghost-click / fallback health check for `(act_mm, vel_thresh_mv_s, window_us)`.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowAssessment {
+    /// Raw voltage plunge (mV) required across `window_us` to reach `vel_thresh_mv_s`.
+    pub req_impulse_mv: f32,
+    /// Minimum noise-safe impulse (mV) for this actuation depth.
+    pub min_safe_impulse_mv: f32,
+    /// Recommended Auto Speed Window (ms).
+    pub auto_window_ms: f32,
+    /// True when the window is short enough that ADC noise (~12-16 mV p-p) or resting tremors can cause ghost clicks.
+    pub ghost_risk: bool,
+    /// True when the window is very long (> 18 ms or > 42 mV impulse): fast clicks still fire, gentle clicks defer to Optical.
+    pub very_long: bool,
+}
+
+pub fn check_window_health(
+    act_mm: f32,
+    vel_thresh_mv_s: i32,
+    window_us: u16,
+) -> WindowAssessment {
+    let win_ms = (window_us as f32) / 1000.0;
+    let auto_window_ms = auto_speed_window_ms(act_mm, vel_thresh_mv_s);
+    let depth_frac = ((0.10 - act_mm.clamp(0.01, 0.10)) / 0.09).clamp(0.0, 1.0);
+    let min_safe_impulse_mv = 12.0 + depth_frac * 9.0; // 12 mV @ 0.10 mm .. 21 mV @ 0.01 mm
+    let req_impulse_mv = (vel_thresh_mv_s.max(0) as f32) * (win_ms / 1000.0);
+
+    let ghost_risk = vel_thresh_mv_s > 0
+        && (win_ms < 5.0 || req_impulse_mv < min_safe_impulse_mv);
+    let very_long = vel_thresh_mv_s > 0 && !ghost_risk && (win_ms > 18.0 || req_impulse_mv > 42.0);
+
+    WindowAssessment {
+        req_impulse_mv,
+        min_safe_impulse_mv,
+        auto_window_ms,
+        ghost_risk,
+        very_long,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CalTracePoint {
     pub t_ms: f64,
@@ -160,9 +235,6 @@ pub fn evaluate_ci_config(cfg: ClickIntentConfig, events: &[ClickEventSummary]) 
                 passed = true;
                 lat = 0.0;
             }
-        } else if cfg.depth_override_01 > 0 && ev.peak_travel_mm >= cfg.depth_override_01 as f32 / 100.0 {
-            passed = true;
-            lat = 6.0;
         }
 
         if ev.is_intentional {
@@ -210,4 +282,28 @@ pub fn optimize_ci_from_events(events: &[ClickEventSummary], speed_only: bool) -
         }
     }
     best.map(|b| b.1).unwrap_or_else(|| evaluate_ci_config(ClickIntentConfig::preset_recommended(), events))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_speed_window_scales_up_for_shallow_actuation_and_flags_low_window_ghost_risk() {
+        assert!((auto_speed_window_ms(0.10, 2000) - 8.0).abs() < 0.01);
+        assert!((auto_speed_window_ms(0.05, 2000) - 12.0).abs() < 0.01);
+        assert!((auto_speed_window_ms(0.02, 2000) - 14.0).abs() < 0.01);
+
+        let low = check_window_health(0.02, 2000, 2000);
+        assert!(low.ghost_risk);
+        assert!(!low.very_long);
+
+        let auto_snipe = check_window_health(0.02, 2000, 14000);
+        assert!(!auto_snipe.ghost_risk);
+        assert!(!auto_snipe.very_long);
+
+        let std = check_window_health(0.10, 2000, 8000);
+        assert!(!std.ghost_risk);
+        assert!(!std.very_long);
+    }
 }
