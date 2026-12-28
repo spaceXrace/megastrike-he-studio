@@ -7,11 +7,12 @@ use crate::hid::{
     build_patched_firmware, sha256_hex,
 };
 use crate::math::click_intent::auto_speed_window_ms;
+use crate::ui::fx::{StudioFx, draw_burning_text, draw_electric_text};
 use crate::ui::theme::{
-    ACCENT_AMBER, ACCENT_AMBER_TEXT, ACCENT_BLUE, ACCENT_BLUE_TEXT, ACCENT_GREEN,
-    ACCENT_GREEN_TEXT, ACCENT_RED, BORDER_HAIRLINE, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY,
-    alpen_font, card, draw_mouse_hero, primary_button, secondary_button, status_pill,
-    toggle_switch, toggle_switch_enabled,
+    ACCENT_AMBER, ACCENT_AMBER_TEXT, ACCENT_BLUE_TEXT, ACCENT_GREEN, ACCENT_GREEN_TEXT,
+    ACCENT_RED, BORDER_HAIRLINE, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, alpen_font, card,
+    draw_mouse_hero, primary_button, secondary_button, status_pill, toggle_switch,
+    toggle_switch_colored,
 };
 use egui::Vec2;
 use std::path::PathBuf;
@@ -68,6 +69,7 @@ pub fn show_dashboard(
     worker: &HidWorker,
     ci_draft: &mut ClickIntentConfig,
     pv_draft: &mut PureVectorConfig,
+    fx: &mut StudioFx,
 ) {
     // Poll non-blocking background file dialog result (keeps Wayland/Hyprland ping loop responsive!)
     if let Some(rx) = &st.dialog_rx {
@@ -147,16 +149,12 @@ pub fn show_dashboard(
         ui.columns(2, |cols| {
             // Left: Minimalist Vector Mouse Silhouette
             cols[0].vertical_centered(|ui| {
-                let ci_on = snap
-                    .ci_status
-                    .as_ref()
-                    .map(|c| c.config.enabled != 0)
-                    .unwrap_or(ci_draft.enabled != 0);
-                let pv_on = snap
-                    .pv_status
-                    .as_ref()
-                    .map(|p| p.config.enabled != 0)
-                    .unwrap_or(pv_draft.enabled != 0);
+                let ci_on = ci_draft.enabled != 0;
+                let snipe_on_hero = ci_draft.is_supersnipe();
+                let pv_on = pv_draft.enabled != 0;
+                if pv_on || (ci_on && snipe_on_hero) {
+                    fx.mark_ambient_active();
+                }
                 let pv_gains = snap
                     .pv_status
                     .as_ref()
@@ -170,28 +168,39 @@ pub fn show_dashboard(
                     eff_lmb,
                     eff_rmb,
                     ci_on,
+                    snipe_on_hero,
                     pv_on,
                     &pv_gains,
                     live.active_dpi,
+                    fx.time_s(),
+                    fx.hall_flash_age(),
+                    fx.polar_bloom_age(),
                 );
             });
 
             // Right: Two Clean Instant Feature Rows
             cols[1].vertical(|ui| {
                 ui.add_space(10.0);
+                let time_s = fx.time_s();
 
                 // Row 1: Hall Strike Quick Toggle (title + toggle on top, full-width description below)
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("HALL STRIKE")
-                            .font(alpen_font(17.5))
-                            .color(TEXT_PRIMARY),
+                    draw_electric_text(
+                        ui,
+                        "HALL STRIKE",
+                        alpen_font(17.5),
+                        fx.hall_flash_age(),
+                        TEXT_PRIMARY,
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mut on = ci_draft.enabled != 0;
-                        if toggle_switch(ui, &mut on).changed() {
+                        let resp = toggle_switch(ui, &mut on);
+                        if resp.changed() {
                             ci_draft.enabled = if on { 1 } else { 0 };
                             worker.send(HidCmd::SetClickIntent(*ci_draft));
+                            if on {
+                                fx.trigger_hall_strike(Some(resp.rect.center()));
+                            }
                         }
                     });
                 });
@@ -211,17 +220,22 @@ pub fn show_dashboard(
                 ui.label(egui::RichText::new(ci_sub).size(11.0).color(TEXT_TERTIARY));
 
                 // Subpoint under Hall Strike: SUPERSNIPE (greyed out when Hall Strike is off)
-                ui.add_space(10.0);
+                ui.add_space(13.0);
                 let ci_enabled = ci_draft.enabled != 0;
                 let mut snipe_on = ci_draft.is_supersnipe();
+                let snipe_burning = ci_enabled && snipe_on;
+                if snipe_burning {
+                    fx.mark_ambient_active();
+                }
                 let snipe_supported = snap
                     .ci_status
                     .as_ref()
                     .map(|c| c.layout_ver >= 18)
                     .unwrap_or(true);
                 let disabled_text = egui::Color32::from_rgb(76, 82, 96);
-                let accent_bar_col = if ci_enabled && snipe_on {
-                    ACCENT_BLUE
+                let ember_pulse = 0.82 + 0.18 * (time_s * 10.2).sin();
+                let accent_bar_col = if snipe_burning {
+                    egui::Color32::from_rgb(255, (118.0 + 48.0 * ember_pulse) as u8, 22)
                 } else if ci_enabled {
                     BORDER_HAIRLINE
                 } else {
@@ -231,26 +245,50 @@ pub fn show_dashboard(
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
                     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(2.5, 42.0), egui::Sense::hover());
+                    if snipe_burning {
+                        ui.painter().rect_filled(
+                            bar_rect.expand2(Vec2::new(2.0, 2.0)),
+                            3.0,
+                            egui::Color32::from_rgba_unmultiplied(255, 84, 12, (70.0 * ember_pulse) as u8),
+                        );
+                    }
                     ui.painter().rect_filled(bar_rect, 2.0, accent_bar_col);
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
+                        let mut label_center = ui.cursor().min;
+                        let mut replay_snipe = false;
+                        let mut toggle_center = None;
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("SUPERSNIPE")
-                                    .font(alpen_font(13.5))
-                                    .color(if !ci_enabled {
-                                        disabled_text
-                                    } else if snipe_on {
-                                        ACCENT_BLUE_TEXT
-                                    } else {
-                                        TEXT_PRIMARY
-                                    }),
-                            );
+                            if snipe_burning {
+                                let lbl_resp = draw_burning_text(
+                                    ui,
+                                    fx,
+                                    "SUPERSNIPE",
+                                    alpen_font(13.5),
+                                );
+                                label_center = lbl_resp.rect.center();
+                                if lbl_resp.clicked() {
+                                    replay_snipe = true;
+                                }
+                            } else {
+                                let lbl_resp = ui.label(
+                                    egui::RichText::new("SUPERSNIPE")
+                                        .font(alpen_font(13.5))
+                                        .color(if !ci_enabled { disabled_text } else { TEXT_PRIMARY }),
+                                );
+                                label_center = lbl_resp.rect.center();
+                            }
                             if ci_enabled && !snipe_supported {
                                 status_pill(ui, "FW v1.0.18+", ACCENT_AMBER, ACCENT_AMBER_TEXT);
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let resp = toggle_switch_enabled(ui, &mut snipe_on, ci_enabled);
+                                let resp = toggle_switch_colored(
+                                    ui,
+                                    &mut snipe_on,
+                                    ci_enabled,
+                                    egui::Color32::from_rgb(255, 110, 24),
+                                );
+                                toggle_center = Some(resp.rect.center());
                                 if ci_enabled && resp.changed() {
                                     if snipe_on {
                                         ci_draft.act_override_01 = ClickIntentConfig::SUPERSNIPE_ACT_01;
@@ -259,6 +297,7 @@ pub fn show_dashboard(
                                             ci_draft.vel_thresh_mv_s,
                                         );
                                         ci_draft.window_us = (win_ms * 1000.0).round() as u16;
+                                        fx.trigger_supersnipe(resp.rect.center(), Some(label_center));
                                     } else {
                                         ci_draft.act_override_01 = 0;
                                         let win_ms = auto_speed_window_ms(0.10, ci_draft.vel_thresh_mv_s);
@@ -268,6 +307,11 @@ pub fn show_dashboard(
                                 }
                             });
                         });
+                        if replay_snipe {
+                            if let Some(tc) = toggle_center {
+                                fx.trigger_supersnipe(tc, Some(label_center));
+                            }
+                        }
                         let snipe_desc = if !ci_enabled {
                             "Ultra-sensitive 0.02 mm trigger (enable Hall Strike first).".to_string()
                         } else if snipe_on {
@@ -307,9 +351,13 @@ pub fn show_dashboard(
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mut on = pv_draft.enabled != 0;
-                        if toggle_switch(ui, &mut on).changed() {
+                        let resp = toggle_switch(ui, &mut on);
+                        if resp.changed() {
                             pv_draft.enabled = if on { 1 } else { 0 };
                             worker.send(HidCmd::SetPureVector(*pv_draft));
+                            if on {
+                                fx.trigger_polar_aim(Some(resp.rect.center()));
+                            }
                         }
                     });
                 });

@@ -8,6 +8,7 @@ use crate::math::purevector::{
     compose_iterative_refinement, fit_purevector, fit_to_fw_config, split_half_repeatability,
 };
 use crate::ui::charts::{draw_bias_bar_chart, draw_live_pv_polar, draw_polar_chart};
+use crate::ui::fx::{StudioFx, draw_3d_hit_burst};
 use crate::ui::theme::{
     ACCENT_AMBER, ACCENT_AMBER_TEXT, ACCENT_BLUE, ACCENT_BLUE_TEXT, ACCENT_GREEN,
     ACCENT_GREEN_TEXT, ACCENT_RED, BG_WELL, BORDER_HAIRLINE, TEXT_PRIMARY, TEXT_SECONDARY,
@@ -202,6 +203,7 @@ pub struct AimTrainerState {
     rec_tracks: Vec<TrackTrial>,
     rng_state: u64,
     last_click_flash: Option<Instant>,
+    last_hit_burst: Option<(Pos2, Instant)>,
     pub last_ttk_text: String,
     pub status_msg: String,
 }
@@ -266,6 +268,7 @@ impl Default for AimTrainerState {
                 .map(|d| d.as_nanos() as u64 ^ 0x9E37_79B9_7F4A_7C15)
                 .unwrap_or(0x9E37_79B9_7F4A_7C15),
             last_click_flash: None,
+            last_hit_burst: None,
             last_ttk_text: String::new(),
             status_msg: String::new(),
         };
@@ -951,6 +954,7 @@ pub fn show_aim_trainer_tab(
     snap: &HidSnapshot,
     worker: &HidWorker,
     window_focused: bool,
+    fx: &mut StudioFx,
 ) {
     let has_live_dpi = snap.live.active_dpi >= 50;
     let has_custom_fw = snap.pv_status.is_some();
@@ -964,6 +968,11 @@ pub fn show_aim_trainer_tab(
     }
 
     // Header + Hardware Polar Aim Master Switch
+    let pv_is_on = snap
+        .pv_status
+        .as_ref()
+        .map(|p| p.config.enabled != 0)
+        .unwrap_or(st.draft_pv.enabled != 0);
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(
@@ -979,14 +988,14 @@ pub fn show_aim_trainer_tab(
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if has_custom_fw {
-                let mut hw_on = snap
-                    .pv_status
-                    .as_ref()
-                    .map(|p| p.config.enabled != 0)
-                    .unwrap_or(st.draft_pv.enabled != 0);
-                if toggle_switch(ui, &mut hw_on).changed() {
+                let mut hw_on = pv_is_on;
+                let resp = toggle_switch(ui, &mut hw_on);
+                if resp.changed() {
                     st.draft_pv.enabled = if hw_on { 1 } else { 0 };
                     worker.send(HidCmd::SetPureVector(st.draft_pv));
+                    if hw_on {
+                        fx.trigger_polar_aim(Some(resp.rect.center()));
+                    }
                 }
                 ui.label(
                     egui::RichText::new(if hw_on { "Active" } else { "Off" })
@@ -1091,6 +1100,7 @@ pub fn show_aim_trainer_tab(
                                 st.draft_pv = fw_cfg;
                                 worker.send(HidCmd::SetPureVector(st.draft_pv));
                                 st.save_session_to_disk();
+                                fx.trigger_polar_aim(Some(apply_resp.rect.center()));
                                 st.status_msg = format!(
                                     "Multi-day curve ({n_runs} sessions) applied live. Run Blind A/B to verify."
                                 );
@@ -1586,6 +1596,7 @@ pub fn show_aim_trainer_tab(
                 if push_resp.clicked() {
                     st.draft_pv.enabled = 1;
                     worker.send(HidCmd::SetPureVector(st.draft_pv));
+                    fx.trigger_polar_aim(Some(push_resp.rect.center()));
                 } else if !has_custom_fw {
                     push_resp.on_disabled_hover_text("Requires custom firmware on the G6 HE 8K.");
                 }
@@ -1795,6 +1806,7 @@ fn show_3d_viewport(
                     }
                 }
                 if hit {
+                    st.last_hit_burst = Some((rect.center(), Instant::now()));
                     st.cur_flick = None;
                     st.flicks_in_set += 1;
                     if st.flick_queue.is_empty() {
@@ -1966,6 +1978,15 @@ fn show_3d_viewport(
                 let on = (st.cam_yaw - ty).hypot(st.cam_pitch - tp) <= rad;
                 draw_orb(ty, tp, rad, if on { ACCENT_GREEN } else { ACCENT_AMBER }, Color32::WHITE);
             }
+        }
+    }
+
+    if let Some((pos, t0)) = st.last_hit_burst {
+        let age = t0.elapsed().as_secs_f32();
+        if age < 0.26 {
+            draw_3d_hit_burst(&p, pos, age);
+        } else {
+            st.last_hit_burst = None;
         }
     }
 

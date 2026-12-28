@@ -7,6 +7,7 @@ use crate::hid::{DeviceMode, G6HeDevice, HidCmd, HidWorker};
 use crate::ui::aim_trainer_tab::{AimTrainerState, TrainerMode, show_aim_trainer_tab};
 use crate::ui::click_intent_tab::{ClickIntentTabState, show_click_intent_tab};
 use crate::ui::dashboard::{DashboardState, show_dashboard};
+use crate::ui::fx::StudioFx;
 use crate::ui::theme::{
     ACCENT_AMBER, ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_SIDEBAR, BORDER_HAIRLINE,
     BackdropPalette, NavIcon, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, WakeDrop, alpen_font,
@@ -35,6 +36,7 @@ struct MegaStrikeApp {
     last_cursor: Option<egui::Pos2>,
     wake_trail: VecDeque<(egui::Pos2, egui::Vec2, Instant)>,
     click_pulse: Option<(egui::Pos2, Instant)>,
+    fx: StudioFx,
     capture_dir: Option<std::path::PathBuf>,
     capture_step: usize,
     capture_wait_frames: usize,
@@ -55,6 +57,7 @@ impl Default for MegaStrikeApp {
             last_cursor: None,
             wake_trail: VecDeque::with_capacity(24),
             click_pulse: None,
+            fx: StudioFx::default(),
             capture_dir: None,
             capture_step: 0,
             capture_wait_frames: 0,
@@ -123,11 +126,17 @@ impl eframe::App for MegaStrikeApp {
                         panel_rect.y_range(),
                         egui::Stroke::new(1.0_f32, BORDER_HAIRLINE),
                     );
-                    ui.label(
-                        egui::RichText::new("MEGASTRIKE")
-                            .font(alpen_font(17.5))
-                            .color(TEXT_PRIMARY),
+                    let logo_resp = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("MEGASTRIKE")
+                                .font(alpen_font(17.5))
+                                .color(TEXT_PRIMARY),
+                        )
+                        .sense(egui::Sense::click()),
                     );
+                    if logo_resp.clicked() {
+                        self.fx.trigger_logo_easter_egg();
+                    }
                     ui.label(
                         egui::RichText::new("HE STUDIO")
                             .font(alpen_font(11.5))
@@ -214,6 +223,7 @@ impl eframe::App for MegaStrikeApp {
             .show(ctx, |ui| {
                 if !playing_3d {
                     let panel_rect = ui.max_rect().expand2(egui::Vec2::new(28.0, 22.0));
+                    self.fx.begin_frame(panel_rect);
                     let now = Instant::now();
                     let pointer_now = ctx.input(|i| i.pointer.hover_pos());
                     let clicked_pos = ctx.input(|i| {
@@ -288,11 +298,9 @@ impl eframe::App for MegaStrikeApp {
                         }
                     }
 
-                    let mut animate_bg = !self.wake_trail.is_empty();
                     let pulse_arg = self.click_pulse.and_then(|(p, t0)| {
                         let age = now.duration_since(t0).as_secs_f32();
                         if age < 0.42 {
-                            animate_bg = true;
                             Some((p, age))
                         } else {
                             None
@@ -307,6 +315,7 @@ impl eframe::App for MegaStrikeApp {
                         ActiveTab::ClickIntent => BackdropPalette::HallStrike,
                         ActiveTab::PureVector => BackdropPalette::PolarAim,
                     };
+                    let dot_fx = self.fx.build_dot_matrix_fx();
                     draw_magnetic_dot_matrix(
                         ui.painter(),
                         panel_rect,
@@ -314,16 +323,18 @@ impl eframe::App for MegaStrikeApp {
                         active_cursor,
                         &wake_drops,
                         pulse_arg,
+                        &dot_fx,
                     );
-                    if animate_bg && focused {
-                        ctx.request_repaint();
-                    } else if focused {
-                        // Gentle 600 ms idle tick while focused so USB/Wireless hotplug updates automatically
-                        ctx.request_repaint_after(std::time::Duration::from_millis(600));
-                    }
                 }
                 if playing_3d {
-                    show_aim_trainer_tab(ui, &mut self.aim_trainer, &snap, &self.worker, focused);
+                    show_aim_trainer_tab(
+                        ui,
+                        &mut self.aim_trainer,
+                        &snap,
+                        &self.worker,
+                        focused,
+                        &mut self.fx,
+                    );
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                         ActiveTab::Overview => {
@@ -335,6 +346,7 @@ impl eframe::App for MegaStrikeApp {
                                 &self.worker,
                                 &mut self.click_intent.draft,
                                 &mut self.aim_trainer.draft_pv,
+                                &mut self.fx,
                             );
                             if self.click_intent.draft != prev_ci {
                                 self.click_intent.sync_preset_from_draft();
@@ -346,6 +358,7 @@ impl eframe::App for MegaStrikeApp {
                             &snap,
                             &self.worker,
                             focused,
+                            &mut self.fx,
                         ),
                         ActiveTab::PureVector => show_aim_trainer_tab(
                             ui,
@@ -353,8 +366,24 @@ impl eframe::App for MegaStrikeApp {
                             &snap,
                             &self.worker,
                             focused,
+                            &mut self.fx,
                         ),
                     });
+
+                    // Foreground sniper reticle, tracer, muzzle flash & ember sparks overlay
+                    self.fx.draw_foreground(ctx);
+
+                    let animate_bg = !self.wake_trail.is_empty() || self.click_pulse.is_some();
+                    if focused {
+                        if animate_bg || self.fx.has_burst_active() {
+                            ctx.request_repaint();
+                        } else if self.fx.needs_ambient_repaint() {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(20));
+                        } else {
+                            // Gentle 600 ms idle tick while focused so USB/Wireless hotplug updates automatically
+                            ctx.request_repaint_after(std::time::Duration::from_millis(600));
+                        }
+                    }
                 }
             });
 

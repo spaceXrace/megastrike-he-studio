@@ -10,6 +10,7 @@ use crate::math::click_intent::{
     evaluate_ci_config, extract_click_events, mv_to_travel_mm, optimize_ci_from_events,
 };
 use crate::ui::charts::{ScopeClickMarker, draw_ci_cal_scatter, draw_hall_scope};
+use crate::ui::fx::{StudioFx, burning_status_pill, draw_electric_text};
 use crate::ui::theme::{
     ACCENT_AMBER, ACCENT_AMBER_TEXT, ACCENT_BLUE, ACCENT_BLUE_TEXT, ACCENT_GREEN,
     ACCENT_GREEN_TEXT, ACCENT_PURPLE, ACCENT_PURPLE_TEXT, ACCENT_RED, BG_WELL, BORDER_HAIRLINE,
@@ -295,6 +296,7 @@ pub fn show_click_intent_tab(
     snap: &HidSnapshot,
     worker: &HidWorker,
     window_focused: bool,
+    fx: &mut StudioFx,
 ) {
     // Poll non-blocking pkexec result for Linux libinput debounce toggle
     if let Some(rx) = &st.os_debounce_rx {
@@ -357,10 +359,12 @@ pub fn show_click_intent_tab(
     // Header + Master Toggle
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(
-                egui::RichText::new("HALL STRIKE")
-                    .font(alpen_font(26.0))
-                    .color(TEXT_PRIMARY),
+            draw_electric_text(
+                ui,
+                "HALL STRIKE",
+                alpen_font(26.0),
+                fx.hall_flash_age(),
+                TEXT_PRIMARY,
             );
             ui.label(
                 egui::RichText::new("Fires deliberate clicks at 0.10 mm while slow finger rests fall back to the optical switch.")
@@ -370,9 +374,13 @@ pub fn show_click_intent_tab(
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mut on = st.draft.enabled != 0;
-            if toggle_switch(ui, &mut on).changed() {
+            let resp = toggle_switch(ui, &mut on);
+            if resp.changed() {
                 st.draft.enabled = if on { 1 } else { 0 };
                 worker.send(HidCmd::SetClickIntent(st.draft));
+                if on {
+                    fx.trigger_hall_strike(Some(resp.rect.center()));
+                }
             }
             ui.label(
                 egui::RichText::new(if on { "Active" } else { "Off" })
@@ -441,12 +449,13 @@ pub fn show_click_intent_tab(
                 worker.send(HidCmd::SetClickIntent(st.draft));
             }
             if st.draft.is_supersnipe() {
-                status_pill(
-                    ui,
-                    &format!("SUPERSNIPE · {:.2} mm", st.draft.act_override_01 as f32 / 100.0),
-                    ACCENT_BLUE,
-                    ACCENT_BLUE_TEXT,
-                );
+                let lbl = format!("SUPERSNIPE · {:.2} mm", st.draft.act_override_01 as f32 / 100.0);
+                if st.draft.enabled != 0 {
+                    fx.mark_ambient_active();
+                    burning_status_pill(ui, &lbl, fx.time_s());
+                } else {
+                    status_pill(ui, &lbl, ACCENT_BLUE, ACCENT_BLUE_TEXT);
+                }
             } else if st.draft.act_override_01 > 0 {
                 status_pill(
                     ui,
@@ -830,6 +839,13 @@ pub fn show_click_intent_tab(
                 } else {
                     0
                 };
+                if use_custom_act {
+                    let pt = ui
+                        .ctx()
+                        .pointer_interact_pos()
+                        .unwrap_or_else(|| ui.cursor().min);
+                    fx.trigger_supersnipe(pt, None);
+                }
                 changed = true;
                 push_now = true;
             }
